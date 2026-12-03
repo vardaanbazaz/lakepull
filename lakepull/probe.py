@@ -17,12 +17,16 @@ import requests
 import urllib3
 
 from lakepull import analyze, http, paginate, snippets
-from lakepull.errors import LakepullError
-from lakepull.redact import looks_secret_name, mask_headers, mask_url
+from lakepull.errors import LakepullError, UsageError
+from lakepull.redact import is_secret, looks_secret_value, mask_headers, mask_url
 
 MAX_PAGES = 5
 MAX_BYTES = 5_000_000
 MAX_REDIRECTS = 3
+TIMEOUT = 20.0  # seconds per request; one retry, on timeout only
+SLOW_MS = 3000
+# Outcomes where nothing could be probed at all (exit code 1). Everything else produced a report (exit 0).
+COULD_NOT_PROBE = {"dns", "connection", "ssl", "timeout"}
 # Some servers only send CORS headers when the request says which website it comes from.
 ORIGIN = "https://lakepull.example"
 
@@ -45,7 +49,7 @@ PROBLEMS = {
     ),
     "timeout": (
         "The server did not answer in time.",
-        "No reply came within {timeout:g} seconds.",
+        "No reply came within {timeout:g} seconds, even after trying a second time.",
         "Try again in a minute. If it keeps happening, the API may be down or very slow. Check the API's status page or open the address in a browser.",
     ),
     "dns": (
@@ -106,6 +110,7 @@ class ProbeResult:
     records: dict = field(default_factory=dict)  # kind, path, count, sampled, pages_sampled
     fields: list = field(default_factory=list)
     fields_truncated: bool = False
+    retried: bool = False  # the first request timed out and was sent once more
     pagination: dict = field(default_factory=lambda: _no_pagination("Not checked."))
     rate_limit: dict = field(default_factory=dict)  # headers, summary
     cors: dict = field(default_factory=dict)  # allowed, value, detail
@@ -131,16 +136,16 @@ def parse_headers(items: list[str]) -> list[tuple[str, str]]:
         name, sep, value = item.partition(":")
         name, value = name.strip(), value.strip()
         if not sep or not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", name):
-            raise LakepullError(f'bad --header {_hide(item)!r}. Write it as "Name: value", for example "X-API-Key: abc123".')
+            raise UsageError(f'bad --header {_hide(item)!r}. Write it as "Name: value", for example "X-API-Key: abc123".')
         if re.search(r"[\r\n]", value):
-            raise LakepullError(f"bad --header {name!r}: the value cannot contain a line break.")
+            raise UsageError(f"bad --header {name!r}: the value cannot contain a line break.")
         out.append((name, value))
     return out
 
 
 def _hide(item: str) -> str:
     name = item.partition(":")[0]
-    return item if not looks_secret_name(name) else f"{name}: ***"
+    return "***" if is_secret(name, item) or looks_secret_value(item) else item
 
 
 def _check_url(url: str) -> str:
@@ -231,6 +236,7 @@ class _Client:
         self.host = urlsplit(url).netloc
         self.user = [(n, v) for n, v in headers if n.lower() != "user-agent"]  # lakepull's User-Agent stays
         self.timeout, self.budget, self.made = timeout, budget, 0
+        self.retried = False
 
     def get(self, url: str) -> _Page:
         for _ in range(MAX_REDIRECTS + 1):
@@ -250,7 +256,12 @@ class _Client:
                         resp.headers, resp.links, body, cut, round((time.perf_counter() - start) * 1000),
                     )
             except requests.RequestException as err:
-                raise _NetError(_classify(err), err) from err
+                net = _NetError(_classify(err), err)
+                if net.kind == "timeout" and not self.retried:
+                    self.retried = True  # the one retry; it is on top of the page budget
+                    self.budget += 1
+                    continue
+                raise net from err
             location = page.headers.get("Location")
             if 300 <= page.status < 400 and location:
                 url = urljoin(url, location)
@@ -319,7 +330,7 @@ def _fill_response(r: ProbeResult, page: _Page) -> None:
 
     prefixes = ("x-ratelimit", "ratelimit", "x-rate-limit", "retry-after")
     rl = {k: v for k, v in h.items() if k.lower().startswith(prefixes)}
-    r.rate_limit = {"headers": rl, "summary": _rate_summary(rl)}
+    r.rate_limit = {"headers": rl, "summary": _rate_summary(rl), **_rate_facts(rl)}
 
     allow = h.get("Access-Control-Allow-Origin")
     if allow in ("*", ORIGIN):
@@ -345,6 +356,51 @@ def _rate_summary(rl: dict) -> str:
     if "retry-after" in low:
         parts.append(f"retry-after: {low['retry-after']}")
     return ", ".join(parts) or "Rate-limit headers were sent; see the list."
+
+
+_PERIODS = ((60, "minute"), (3600, "hour"), (86400, "day"))
+
+
+def _period(seconds: float, exact: bool) -> str | None:
+    """Plain name for a window length. A window that is not a whole minute/hour/day is only named when exact."""
+    for size, name in _PERIODS:
+        if (seconds == size) if exact else (seconds <= size):
+            return name
+    return f"{int(seconds)} seconds" if exact else None
+
+
+def _rate_facts(rl: dict) -> dict:
+    """limit (int|None), period ('hour'...|None) and whether the period is exact or guessed from the reset time."""
+    low = {k.lower(): v for k, v in rl.items()}
+    limit = next((int(v) for k, v in low.items() if k.endswith("limit") and v.strip().isdigit()), None)
+    combined = " ".join(v for k, v in low.items() if k.endswith("ratelimit"))  # e.g. "limit=100, remaining=99, reset=60"
+    if limit is None and (m := re.search(r"limit=(\d+)", combined)):
+        limit = int(m.group(1))
+    policy = low.get("ratelimit-policy", "")  # e.g. "100;w=3600"
+    if m := re.search(r"(\d+)\s*;\s*w=(\d+)", policy):
+        return {"limit": limit or int(m.group(1)), "period": _period(int(m.group(2)), True), "period_exact": True}
+    reset = next((v for k, v in low.items() if k.endswith("reset") and v.strip().isdigit()), None)
+    if reset is None and (m := re.search(r"reset=(\d+)", combined)):
+        reset = m.group(1)
+    if limit is None:
+        return {"limit": None, "period": None, "period_exact": False}
+    if reset is None:
+        return {"limit": limit, "period": None, "period_exact": False}
+    wait = int(reset) - time.time() if int(reset) > 1_000_000_000 else int(reset)
+    return {"limit": limit, "period": _period(wait, False) if wait > 0 else None, "period_exact": False}
+
+
+def _limit_sentence(r: ProbeResult, sent_secret: bool) -> str | None:
+    rl = r.rate_limit
+    if not rl.get("limit"):
+        return None
+    who = "with your key" if sent_secret else "without a key"
+    n = f"{rl['limit']:,}"
+    if rl["period"] and rl["period_exact"]:
+        return f"Limit: {n} requests per {rl['period']} {who}."
+    if rl["period"]:
+        return f"Limit: {n} requests, probably per {rl['period']}, {who}."
+    return f"Limit: {n} requests (the time period is not stated) {who}."
 
 
 def _wait_text(page: _Page) -> str:
@@ -437,8 +493,7 @@ def _s(n: int, word: str) -> str:
 
 def _verdict(r: ProbeResult, sent_secret: bool) -> str:
     rec, pag = r.records, r.pagination
-    out = ["Works."]
-    out.append("It worked with the key you gave." if sent_secret else "No key needed.")
+    out = ["Works, with the key you gave." if sent_secret else "Works, no key needed."]
     n = rec["count"]
     if rec["kind"] == "list":
         out.append(f"Returns a list of {_s(n, 'item')}" + (" per page." if pag["style"] != "none" else "."))
@@ -460,7 +515,10 @@ def _verdict(r: ProbeResult, sent_secret: bool) -> str:
             out.append(f"More pages exist ({_pag_name(pag)}, confirmed).")
         else:
             out.append(f"It may use {_pag_name(pag)}, but that is a guess.")
-    out.append(f"Answered in {r.response['ms']} ms.")
+    if limit := _limit_sentence(r, sent_secret):
+        out.append(limit)
+    ms = r.response["ms"]
+    out.append(f"Slow: took {ms / 1000:.1f} s." if ms > SLOW_MS else f"Answered in {ms} ms.")
     return " ".join(out)
 
 
@@ -471,8 +529,9 @@ def _pag_name(pag: dict) -> str:
 # ---------- main ----------
 
 
-def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout: float = 10.0) -> ProbeResult:
-    """Look at `url` with at most pages+1 requests. Never raises for what the server does."""
+def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout: float | None = None) -> ProbeResult:
+    """Look at `url` with at most pages+1 requests (+1 retry after a timeout). Never raises for what the server does."""
+    timeout = TIMEOUT if timeout is None else timeout
     url = _check_url(url)
     if not 1 <= pages <= MAX_PAGES:
         raise LakepullError(f"--pages must be between 1 and {MAX_PAGES}, got {pages}.")
@@ -489,7 +548,7 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
         first = client.get(url)
     except _NetError as err:
         _fail(r, err.kind, host=host, timeout=timeout, detail=err.detail)
-        r.requests_made = client.made
+        r.requests_made, r.retried = client.made, client.retried
         return r
     _fill_response(r, first)
     status = first.status
@@ -498,7 +557,7 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
     if status == 429:
         _fail(r, "rate_limited", wait=_wait_text(first))
     elif status in (401, 403):
-        keyhint = " The key you sent was not accepted." if any(looks_secret_name(n) for n, _ in headers) else ""
+        keyhint = " The key you sent was not accepted." if any(is_secret(n, v) for n, v in headers) else ""
         _fail(r, "auth", status=status, keyhint=keyhint)
     elif status == 404:
         _fail(r, "not_found")
@@ -521,11 +580,11 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
 
     if r.ok:
         _analyze(r, client, url, first, pages)
-    r.requests_made = client.made
+    r.requests_made, r.retried = client.made, client.retried
     if r.response and r.outcome in ("ok", "empty", "auth", "rate_limited"):
         r.snippets = snippets.build(url, headers, r.pagination, r.records.get("path", []), r.records.get("kind", "object"), r.records.get("count", 0))
     if r.ok:
-        r.verdict = _verdict(r, any(looks_secret_name(n) for n, _ in headers))
+        r.verdict = _verdict(r, any(is_secret(n, v) for n, v in headers))
     return r
 
 

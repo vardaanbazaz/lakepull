@@ -2,6 +2,27 @@
 
 Newest first.
 
+### 2026-12-04 — Probe fixes: 20 s timeout with one retry, new exit codes, rate limit and "Slow" in the verdict
+- **Decision:** Probe timeout is a fixed 20 s (`probe.TIMEOUT`), no longer the config `timeout`. A timed-out request is sent once more; that one retry is allowed on top of the pages+1 budget and is recorded (`retried`). Responses over 3 s get "Slow: took X s." in place of the "Answered in" sentence. Exit codes: 0 = a report was made (any HTTP status, empty list, non-JSON); 1 = could not probe (DNS, connection refused, SSL, invalid URL, timeout after retry); 2 = wrong usage (`UsageError`, argparse). The verdict names the limit from rate-limit headers; the period is exact only from a `RateLimit-Policy` `w=`, otherwise it is guessed from the reset time and worded "probably per hour".
+- **Why:** Requested. Slow free APIs (a real 10 s timeout happened in testing) should not look dead. Exit 0 for a 401 or 404 means scripts can tell "the API said no" from "nothing could be reached".
+- **Alternatives considered:** Keep the config timeout (the saved file said 10 and would override); retry on any error (more requests, hides real failures); say "per hour" without "probably" (a lie when only the reset time is known).
+- **Tradeoff accepted:** `run` still uses the config timeout, probe ignores it. A timeout costs up to 40 s. The retry breaks the strict pages+1 request cap by one. Exit 0 no longer means the API works; the verdict and `outcome` do.
+- **Source:** `made-now`
+
+### 2026-12-04 — Pagination names `_page`, `_limit`, `_start`, `page_size`, `pageSize`, `size`, `skip`, `take`, `start`; size-only hints
+- **Decision:** These names are recognised in the address and as step sizes. A size parameter alone implies a style to try: `_limit` -> `_page` then `_start`; `take` -> `skip`; `size`/`pageSize`/`page_size` -> `page`. Everything is still only "confirmed" after page 2 is fetched and differs.
+- **Why:** json-server style APIs (jsonplaceholder) and .NET/Java style APIs use these names; "no pagination" was wrong for addresses that already used them.
+- **Alternatives considered:** Guess every name on every probe (blows the request budget).
+- **Tradeoff accepted:** An API with these parameters that the user did not put in the address is still found only through plain `page`/`offset` guesses.
+- **Source:** `made-now`
+
+### 2026-12-04 — Secrets are also masked by value shape (supersedes "by name only")
+- **Decision:** Besides the name rule, a header or query value is hidden when it starts with `sk_`, `pk_`, `rk_`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox?-`, `AKIA`+8, `Bearer `/`Basic `, or is one run of 32+ letters/digits/`_+/=` containing both a letter and a digit. Hyphens are excluded so UUIDs stay readable. The value rule is not applied to response field samples (ids there are not secrets). Error text for a bad `--header` never echoes the item if it looks secret.
+- **Why:** Requested: people paste keys under any name.
+- **Alternatives considered:** Masking every long value (hides UUIDs and ids); entropy scoring (unpredictable).
+- **Tradeoff accepted:** Keys with hyphens or under 32 characters and no known prefix still show under a harmless name. A 32-char hex checksum in a URL parameter is masked.
+- **Source:** `made-now`
+
 ### 2026-12-04 — `probe` reads JSON only, looks at one URL, and uses a plain-data result object
 - **Decision:** `probe.probe()` returns one `ProbeResult` dataclass (plain types, secrets already masked). `report.py` renders it three ways (terminal text, Markdown file, JSON); no renderer touches the network. REST + JSON only; HTML, XML, CSV and the like produce a "not supported yet" style message.
 - **Why:** Phase 4 (a web UI) must reuse the same result. Keeping rendering out of the probe makes that a new renderer, not a rewrite. Beginners mostly pass JSON APIs.
@@ -23,7 +44,7 @@ Newest first.
 - **Tradeoff accepted:** APIs that use other names (e.g. json-server's `_page`) are reported as "no sign of pagination". A cursor token's parameter name is a guess from the key name.
 - **Source:** `made-now`
 
-### 2026-12-04 — Secrets are masked by name, and code snippets read them from environment variables
+### 2026-12-04 — Secrets are masked by name (extended by value shape, see above), and code snippets read them from environment variables
 - **Decision:** Header and query-parameter names matching `authorization|cookie|key|token|secret|passw|credential|signature` are masked as `***` in every output. Snippets use `os.environ[...]`, `process.env[...]` or `$NAME`, named after the header or parameter. Sample values in the field table are masked only for narrow secret-looking field names, and nested objects are never dumped.
 - **Why:** Reports get saved and shared; a beginner should not paste a key into a file by accident.
 - **Alternatives considered:** Masking by value shape (false negatives and positives); one fixed variable name (confusing with several secrets).

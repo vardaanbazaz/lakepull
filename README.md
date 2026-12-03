@@ -21,11 +21,19 @@ lakepull probe https://example.com/api/items --header "X-API-Key: your-key"
 lakepull probe https://example.com/api/items --json
 ```
 
-It sends at most `--pages` + 1 requests (`--pages` is 1 to 5, default 2), waits at most the config `timeout`, and stops at once on a 429. It handles JSON APIs only; anything else gets a "not supported yet" message.
+It sends at most `--pages` + 1 requests (`--pages` is 1 to 5, default 2), waits at most 20 seconds per request (one retry, only if the request timed out), and stops at once on a 429. It handles JSON APIs only; anything else gets a "not supported yet" message.
 
-You get a short verdict (does it work, is a key needed, what comes back), then details: fields and how often they are empty, where the records are, how paging works (each finding marked *confirmed* or *guessed*), rate-limit headers, whether a web page can call it (CORS), an explanation of the technical terms used, and copy-paste curl, Python and JavaScript code. The report is printed, saved as Markdown in `reports/` inside the data folder, and its path is printed. `--json` prints the raw result instead. Exit code is 0 when the API worked, 1 otherwise.
+You get a short verdict (does it work, is a key needed, what comes back), then details: fields and how often they are empty, where the records are, how paging works (each finding marked *confirmed* or *guessed*), rate-limit headers, whether a web page can call it (CORS), an explanation of the technical terms used, and copy-paste curl, Python and JavaScript code. The report is printed, saved as Markdown in `reports/` inside the data folder, and its path is printed. `--json` prints the raw result instead. If a response takes over 3 seconds the verdict says "Slow".
 
-Header values with `key`, `token`, `secret`, `password`, `authorization` or `cookie` in the name (and the same kind of `?api_key=...` address parameters) are never printed or saved. The copy-paste code reads them from environment variables. Names are matched, values are not: a key sent in a header with an innocent name would show.
+Exit codes of `probe`:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The probe ran and saved a report. This includes 401, 403, 404, an empty list and a non-JSON answer: read the verdict to see what happened. |
+| 1 | It could not probe at all: DNS failure, connection refused, secure-connection (SSL) failure, an invalid URL, or a timeout after the retry. |
+| 2 | Wrong usage, such as a malformed `--header` or `--pages 9`. |
+
+Header values (and `?api_key=...` address parameters) are never printed or saved when the name contains `key`, `token`, `secret`, `password`, `authorization` or `cookie`, or when the value looks like a key: a known prefix (`sk_`, `pk_`, `ghp_`, `github_pat_`, `AKIA`, `xox`, `Bearer`) or 32 or more unbroken letters and digits. The copy-paste code reads them from environment variables. A short or oddly shaped key under an innocent name would still show.
 
 ## Commands
 

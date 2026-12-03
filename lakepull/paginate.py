@@ -12,9 +12,17 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from lakepull.analyze import dig
 
-PAGE_PARAMS = ("page", "pageNumber", "page_number", "pageNo")
-OFFSET_PARAMS = ("offset", "skip", "start")
-LIMIT_PARAMS = ("limit", "per_page", "pageSize", "page_size", "size", "count")
+PAGE_PARAMS = ("page", "_page", "pageNumber", "page_number", "pageNo")
+OFFSET_PARAMS = ("offset", "_start", "skip", "start")
+LIMIT_PARAMS = ("limit", "_limit", "per_page", "pageSize", "page_size", "size", "take", "count")
+# A size parameter alone in the address says how this API probably pages: (style, parameter).
+SIZE_IMPLIES = {
+    "_limit": [("page", "_page"), ("offset", "_start")],
+    "take": [("offset", "skip")],
+    "pageSize": [("page", "page")],
+    "page_size": [("page", "page")],
+    "size": [("page", "page")],
+}
 
 _URL_KEYS = {"next", "nexturl", "nextpageurl", "nextlink"}
 _TOKEN_PARAMS = {
@@ -27,7 +35,7 @@ _TOKEN_PARAMS = {
     "continuationtoken": "continuation_token",
 }
 _PAGE_KEYS = {"page", "currentpage", "totalpages", "pagecount", "lastpage", "nextpage"}
-_OFFSET_KEYS = {"offset", "skip"}
+_OFFSET_KEYS = {"offset", "skip", "start"}
 
 
 def _hint(style, via, param=None, next_key=None, next_is_url=False):
@@ -92,6 +100,9 @@ def find_hints(url: str, links: dict, data, kind: str) -> list[dict]:
     for p in OFFSET_PARAMS:
         if p in q:
             hints.append(_hint("offset", "url", p))
+    for size, guesses in SIZE_IMPLIES.items():
+        if size in q:
+            hints.extend(_hint(style, "url", p) for style, p in guesses)
     if kind in ("list", "values"):
         hints.append(_hint("page", "guess", "page"))
         hints.append(_hint("offset", "guess", "offset"))

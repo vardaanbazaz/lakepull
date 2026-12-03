@@ -9,7 +9,7 @@ import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from lakepull.paginate import _set_param
-from lakepull.redact import looks_secret_name, split_secret_params
+from lakepull.redact import is_secret, split_secret_params
 
 LOOP_PAGES = 3  # pages the loops fetch; the reader changes the number
 
@@ -66,8 +66,8 @@ def _mode(pag: dict, kind: str) -> str:
 
 def build(url: str, headers: list[tuple[str, str]], pag: dict, rec_path: list[str], kind: str, n_records: int) -> dict[str, str]:
     clean, qsecret = split_secret_params(url)
-    plain = [(n, v) for n, v in headers if not looks_secret_name(n)]
-    secret_h = [(n, _env(n)) for n, v in headers if looks_secret_name(n)]
+    plain = [(n, v) for n, v in headers if not is_secret(n, v)]
+    secret_h = [(n, _env(n)) for n, v in headers if is_secret(n, v)]
     secret_q = [(n, _env(n)) for n in qsecret]
     args = (clean, plain, secret_h, secret_q, pag, rec_path, _mode(pag, kind), n_records)
     return {"curl": _curl(*args), "python": _python(*args), "javascript": _javascript(*args)}

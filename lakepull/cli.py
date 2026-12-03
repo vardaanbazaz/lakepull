@@ -5,7 +5,7 @@ import sys
 import duckdb
 
 from lakepull import __version__, config, pipeline, probe, report, sources
-from lakepull.errors import LakepullError
+from lakepull.errors import LakepullError, UsageError
 
 
 def _positive_int(text: str) -> int:
@@ -46,7 +46,7 @@ def cmd_run(args) -> None:
 
 def cmd_probe(args) -> int:
     cfg = config.load_or_init()
-    result = probe.probe(args.url, probe.parse_headers(args.header), args.pages, cfg.timeout)
+    result = probe.probe(args.url, probe.parse_headers(args.header), args.pages)
     path = report.save_markdown(cfg.data_dir, result)
     result.report_path = str(path)
     if args.json:
@@ -55,7 +55,7 @@ def cmd_probe(args) -> int:
     else:
         print(report.to_terminal(result))
         print(f"\nReport saved: {path}")
-    return 0 if result.ok else 1
+    return 1 if result.outcome in probe.COULD_NOT_PROBE else 0
 
 
 def cmd_query(args) -> None:
@@ -102,6 +102,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args) or 0
+    except UsageError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
     except LakepullError as err:
         print(f"error: {err}", file=sys.stderr)
         return 1

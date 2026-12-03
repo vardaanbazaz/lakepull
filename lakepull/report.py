@@ -58,7 +58,8 @@ def _details(r: ProbeResult) -> list[tuple[str, str]]:
     if r.headers_sent:
         sent = ", ".join(f"{k}: {v}" for k, v in r.headers_sent.items())
         out.append(("Headers you sent", sent + " (secret values are hidden)"))
-    out.append(("Requests made", f"{r.requests_made} (limit: {r.pages_requested + 1})"))
+    extra = " plus one retry after a timeout" if r.retried else ""
+    out.append(("Requests made", f"{r.requests_made} (limit: {r.pages_requested + 1}{extra})"))
     out += [("Note", n) for n in r.notes]
     return out
 

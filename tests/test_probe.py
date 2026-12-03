@@ -36,7 +36,7 @@ def test_plain_list(site):
     assert f["note"]["type"] == "null" and f["note"]["empty_count"] == 3
     assert f["tags"]["type"] == "list of strings"
     assert f["owner.email"]["empty_count"] == 3  # nested, shown with a dotted name
-    assert r.verdict.startswith("Works. No key needed. Returns a list of 3 items")
+    assert r.verdict.startswith("Works, no key needed. Returns a list of 3 items")
     assert "2 are always empty" in r.verdict  # note, owner.email
     assert r.auth["needed"] == "no"
     assert r.cors["allowed"] is True
@@ -245,7 +245,7 @@ def test_timeout(site):
     site.route = lambda req: Resp(rows(1), delay=1.0)
     r = run(site, timeout=0.2)
     assert r.outcome == "timeout" and "0.2 seconds" in r.verdict and "Try again" in r.verdict
-    assert len(site.requests) == 1
+    assert len(site.requests) == 2 and r.retried  # one retry, no more
 
 
 def test_dns_failure(monkeypatch):
@@ -400,7 +400,7 @@ def test_cli_probe_works_with_no_setup(site, capsys):
 
 def test_cli_json_and_exit_code(site, capsys):
     site.route = lambda req: Resp({}, status=404)
-    assert cli.main(["probe", site.url(), "--json"]) == 1
+    assert cli.main(["probe", site.url(), "--json"]) == 0  # a report was made, so 0
     cap = capsys.readouterr()
     data = json.loads(cap.out)  # stdout is pure JSON
     assert data["outcome"] == "not_found" and data["report_path"] in cap.err
@@ -413,5 +413,146 @@ def test_cli_header_and_pages_flags(site, capsys):
     assert SECRET not in capsys.readouterr().out
     with pytest.raises(SystemExit):
         cli.main(["probe", site.url(), "--pages", "6"])
-    assert cli.main(["probe", site.url(), "--header", "oops"]) == 1
+    assert cli.main(["probe", site.url(), "--header", "oops"]) == 2
     assert cli.main(["probe", "not a url"]) == 1
+
+
+# ---- fixes round: timeout retry, slow, exit codes, rate limit words, pagination names, value masking ----
+
+
+def test_timeout_retried_once_then_works(site):
+    calls = []
+
+    def route(req):
+        calls.append(1)
+        return Resp(rows(1), delay=1.0 if len(calls) == 1 else 0)
+
+    site.route = route
+    r = run(site, timeout=0.3, pages=1)
+    assert r.ok and r.retried and "retry" in dict(report._details(r))["Requests made"]
+
+
+def test_other_errors_are_not_retried(site):
+    site.route = lambda req: Resp({}, status=500)
+    run(site)
+    assert len(site.requests) == 1
+
+
+def test_default_timeout_is_20_seconds():
+    assert probe.TIMEOUT == 20
+
+
+def test_slow_response_is_called_out(site, monkeypatch):
+    monkeypatch.setattr(probe, "SLOW_MS", 100)
+    site.route = lambda req: Resp(rows(1), delay=0.3)
+    r = run(site, pages=1)
+    assert re.search(r"Slow: took \d+\.\d s\.", r.verdict) and "Answered in" not in r.verdict
+    assert len(r.verdict.split(". ")) <= 6
+    site.route = lambda req: Resp(rows(1))
+    assert "Slow" not in run(site, pages=1).verdict
+
+
+def test_exit_codes(site, monkeypatch, capsys):
+    def code(*argv):
+        c = cli.main(["probe", *argv])
+        capsys.readouterr()
+        return c
+
+    for resp in (Resp({}, status=401), Resp({}, status=403), Resp({}, status=404), Resp({"results": []}), Resp("<html></html>", ctype="text/html"), Resp("a,b", ctype="text/csv")):
+        site.route = lambda req, resp=resp: resp
+        assert code(site.url()) == 0, resp.status
+    dead = Site()
+    refused = dead.url()
+    dead.close()
+    assert code(refused) == 1
+    assert code("not a url") == 1
+    site.route = lambda req: Resp(rows(1), delay=1.0)
+    monkeypatch.setattr(probe, "TIMEOUT", 0.2)
+    assert code(site.url()) == 1
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(socket.gaierror(-2, "Name or service not known")))
+    assert code("https://no-such-host.example/") == 1
+    assert code(site.url(), "--header", "oops") == 2
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["probe", site.url(), "--pages", "0"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "headers, key, words",
+    [
+        ({"RateLimit-Policy": "100;w=3600", "RateLimit-Limit": "100"}, False, "Limit: 100 requests per hour without a key."),
+        ({"X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "50", "X-RateLimit-Reset": "{in30min}"}, False, "Limit: 60 requests, probably per hour, without a key."),
+        ({"X-RateLimit-Limit": "60", "X-RateLimit-Reset": "{in30min}"}, True, "Limit: 60 requests, probably per hour, with your key."),
+        ({"X-RateLimit-Limit": "30", "X-RateLimit-Reset": "40"}, False, "probably per minute"),
+        ({"RateLimit": "limit=500, remaining=9, reset=40"}, False, "Limit: 500 requests, probably per minute, without a key."),
+        ({"X-RateLimit-Limit": "120"}, False, "Limit: 120 requests (the time period is not stated) without a key."),
+    ],
+)
+def test_rate_limit_in_verdict(site, headers, key, words):
+    import time
+
+    headers = {k: v.replace("{in30min}", str(int(time.time()) + 1800)) for k, v in headers.items()}
+    site.route = lambda req: Resp(rows(1), headers=headers)
+    r = run(site, pages=1, headers=[("X-Api-Key", "abc")] if key else [])
+    assert words in r.verdict
+    assert len(r.verdict.split(". ")) <= 6
+
+
+def test_no_limit_headers_no_limit_sentence(site):
+    site.route = lambda req: Resp(rows(1))
+    assert "Limit:" not in run(site, pages=1).verdict
+
+
+@pytest.mark.parametrize(
+    "query, style, param",
+    [
+        ("_page=1", "page", "_page"),
+        ("_start=0&_limit=3", "offset", "_start"),
+        ("_limit=3", "page", "_page"),  # size alone implies json-server paging
+        ("take=3", "offset", "skip"),
+        ("size=3", "page", "page"),
+        ("pageSize=3", "page", "page"),
+        ("page_size=3", "page", "page"),
+        ("skip=0&take=3", "offset", "skip"),
+        ("start=0&size=3", "offset", "start"),
+    ],
+)
+def test_more_pagination_names(site, query, style, param):
+    def route(req):
+        q = req.query
+        step = int(next((q[k] for k in ("_limit", "take", "size", "pageSize", "page_size") if k in q), 3))
+        if param in ("_page", "page"):
+            first = (int(q.get(param, 1)) - 1) * step + 1
+        else:
+            first = int(q.get(param, 0)) + 1
+        return Resp(rows(first, step))
+
+    site.route = route
+    r = run(site, path="/items?" + query)
+    assert (r.pagination["style"], r.pagination["param"], r.pagination["confidence"]) == (style, param, "confirmed"), r.pagination
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["sk_live_abcdef", "pk_test_123", "ghp_abcdefgh", "github_pat_11ABC", "AKIAIOSFODNN7EXAMPLE", "xoxb-123-456", "Bearer abc.def", "bearer x", "Zx9Kq2Lm4Pv7Rt1Ws5Yb8Nc3Hd6Jf0Ga"],
+)
+def test_key_shaped_values_are_masked_whatever_the_name(site, value):
+    site.route = lambda req: Resp(rows(1))
+    r = run(site, path=f"/items?harmless={value.replace(' ', '%20')}", pages=1, headers=[("X-Foo", value), ("Accept-Language", "en")])
+    everything = "\n".join([report.to_json(r), report.to_markdown(r), report.to_terminal(r), *r.snippets.values()])
+    assert value not in everything and value.replace(" ", "%20") not in everything
+    assert r.headers_sent == {"X-Foo": "***", "Accept-Language": "en"}
+    assert 'os.environ["X_FOO"]' in r.snippets["python"] and 'os.environ["HARMLESS"]' in r.snippets["python"]
+
+
+def test_ordinary_values_are_not_masked(site):
+    ids = ["ae7b3174-8be8-4d53-a3a5-9b8240970eea", "en-US,en;q=0.9", "application/json", "a" * 40, "12345678901234567890123456789012"]
+    from lakepull.redact import is_secret
+
+    assert not any(is_secret("X-Thing", v) for v in ids)  # UUID, plain words, letters only, digits only
+
+
+def test_bad_header_message_does_not_echo_a_key(capsys):
+    assert cli.main(["probe", "https://x.test/", "--header", "sk_live_abcdef0123456789"]) == 2
+    err = capsys.readouterr().err
+    assert "sk_live" not in err and "Name: value" in err
