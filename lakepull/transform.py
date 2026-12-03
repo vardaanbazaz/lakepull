@@ -1,42 +1,90 @@
-import logging
-from typing import NamedTuple
+"""Raw API records -> flat rows. One level of nesting becomes columns; anything deeper is JSON text."""
 
-from lakepull.schema import Column, coerce, primary_key
+import hashlib
+import json
+from typing import Any, NamedTuple
 
-logger = logging.getLogger(__name__)
+from lakepull.schema import HASH_COLUMN, RESERVED, Column, coerce, infer_type, sanitize_name
 
 
 class Transformed(NamedTuple):
+    columns: list[Column]  # columns present in this batch, key first
     rows: list[tuple]
-    dropped_no_id: int
+    dropped_no_key: int
+    not_objects: int
     duplicates: int
-    ignored_fields: list[str]
+    bad_values: dict[str, int]  # column -> values that did not fit its type and became NULL
 
 
-def transform(raw: list[dict], columns: list[Column]) -> Transformed:
-    """Raw records -> row tuples in schema order. Last record wins per id."""
-    pk = primary_key(columns)
-    known = {c.name for c in columns}
-    by_id: dict[str, tuple] = {}
-    dropped = duplicates = 0
-    ignored: set[str] = set()
+def unique_name(key: str, taken) -> str:
+    """Clean column name for an API field that is not in `taken` and not one of lakepull's own columns."""
+    base = name = sanitize_name(key)
+    n = 2
+    while name in taken or name in RESERVED:
+        name, n = f"{base[:58]}_{n}", n + 1
+    return name
 
+
+def flatten(rec: dict) -> dict[str, Any]:
+    """{"address": {"city": "x"}} -> {"address_city": "x"}. Deeper dicts and lists stay as values (stored as JSON)."""
+    out: dict[str, Any] = {}
+    for key, value in rec.items():
+        if isinstance(value, dict) and value:
+            for sub, inner in value.items():
+                out[unique_name(f"{key}_{sub}", out)] = inner
+        else:
+            out[unique_name(key, out)] = value
+    return out
+
+
+def record_hash(rec: dict) -> str:
+    text = json.dumps(rec, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def transform(raw: list, key: str | None, existing: dict[str, str]) -> Transformed:
+    """`key`: the primary-key column, or None to use a hash of the whole record.
+
+    `existing`: column -> type of the table already in the database ({} if none). Its types win.
+    Only columns present in this batch are returned, so a field the API stopped sending never
+    overwrites old values with NULL. Last record wins per key.
+    """
+    flats: list[dict] = []
+    hashes: list[str | None] = []
+    not_objects = 0
     for rec in raw:
-        ignored.update(k for k in rec if k not in known)
-        row = tuple(coerce(rec.get(c.name), c.sql_type) for c in columns)
-        key = row[[c.name for c in columns].index(pk)]
-        if key is None:
+        if not isinstance(rec, dict):
+            not_objects += 1
+            continue
+        flats.append(flatten(rec))
+        hashes.append(record_hash(rec) if key is None else None)
+
+    key_name = key or HASH_COLUMN
+    names: list[str] = [key_name]
+    for flat in flats:
+        names.extend(n for n in flat if n not in names)
+    if key is None:
+        for flat, h in zip(flats, hashes):
+            flat[HASH_COLUMN] = h
+
+    types = {n: existing.get(n) or ("VARCHAR" if n == HASH_COLUMN else infer_type(f.get(n) for f in flats)) for n in names}
+    columns = [Column(n, types[n], primary_key=(n == key_name)) for n in names]
+
+    by_key: dict[Any, tuple] = {}
+    dropped = duplicates = 0
+    bad: dict[str, int] = {}
+    for flat in flats:
+        row = []
+        for c in columns:
+            try:
+                row.append(coerce(flat.get(c.name), c.sql_type))
+            except ValueError:
+                row.append(None)
+                bad[c.name] = bad.get(c.name, 0) + 1
+        if row[0] is None:
             dropped += 1
             continue
-        if key in by_id:
+        if row[0] in by_key:
             duplicates += 1
-        by_id[key] = row
-
-    result = Transformed(list(by_id.values()), dropped, duplicates, sorted(ignored))
-    if dropped:
-        logger.warning("dropped %d record(s) with no %s", dropped, pk)
-    if duplicates:
-        logger.warning("collapsed %d duplicate %s value(s) within the batch", duplicates, pk)
-    if ignored:
-        logger.warning("ignored new/unknown API fields: %s", ", ".join(result.ignored_fields))
-    return result
+        by_key[row[0]] = tuple(row)
+    return Transformed(columns, list(by_key.values()), dropped, not_objects, duplicates, bad)

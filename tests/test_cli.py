@@ -1,91 +1,118 @@
-import duckdb
+import pytest
 
-from lakepull import cli
+from lakepull import apis, cli, config
+from conftest import Resp, item, paged
 
 
-def test_sources(capsys):
-    assert cli.main(["sources"]) == 0
-    assert capsys.readouterr().out.split() == ["breweries"]
+def out_err(capsys):
+    c = capsys.readouterr()
+    return c.out, c.err
 
 
 def test_init(capsys):
     assert cli.main(["init"]) == 0
-    out = capsys.readouterr().out
-    assert "created config" in out and "data folder" in out
+    assert "created config" in capsys.readouterr().out
     assert cli.main(["init"]) == 0
     assert "kept existing" in capsys.readouterr().out
 
 
-def test_run_without_init_sets_up_config_and_data_folder(api, make_brewery, capsys):
-    from lakepull import config
-
-    api.script = [(200, [make_brewery(1)]), (200, [])]
-    assert not config.config_file().exists()
-    assert cli.main(["run", "breweries", "--pages", "2"]) == 0
-    assert config.config_file().is_file()
-    assert config.load_config().db_path.is_file()
-    assert "1 new" in capsys.readouterr().out
+def test_sources_command_is_gone():
+    with pytest.raises(SystemExit) as e:
+        cli.main(["sources"])
+    assert e.value.code == 2
 
 
-def test_query_without_init_sets_up_then_says_no_database(capsys):
-    from lakepull import config
+def test_whole_flow(cfg_ready, site, capsys, monkeypatch, tmp_path):
+    site.route = paged([item(i) for i in range(1, 6)], per_page=2)
+    url = site.url("/items")
 
-    assert cli.main(["query", "SELECT 1"]) == 1
-    assert "no database yet" in capsys.readouterr().err
-    assert config.config_file().is_file()
+    assert cli.main(["list"]) == 0
+    out, _ = out_err(capsys)
+    assert "No APIs saved yet" in out and "breweries" in out  # built-in example is offered, not yet saved
+
+    assert cli.main(["save", "things", url]) == 0
+    out, _ = out_err(capsys)
+    assert out.startswith("Verdict: Works") and "Saved API 'things'" in out and "primary key:  id" in out
+    assert "records at:   data" in out and "page numbers (?page), confirmed" in out
+
+    assert cli.main(["list"]) == 0
+    out, _ = out_err(capsys)
+    assert "things" in out and "never run" in out
+
+    assert cli.main(["run", "things", "--pages", "2"]) == 0
+    out, err = out_err(capsys)
+    assert "fetched 4 records from 2 page(s): 4 new, 0 updated" in out and "matched on: id" in out and err == ""
+
+    assert cli.main(["list"]) == 0
+    out, _ = out_err(capsys)
+    assert "never run" not in out and " 4" in out
+
+    assert cli.main(["show", "things"]) == 0
+    out, _ = out_err(capsys)
+    assert "latest report: " in out and ".md" in out and "address_city" in out
+
+    assert cli.main(["data", "things", "--limit", "2"]) == 0
+    out, _ = out_err(capsys)
+    assert "showing 2 of 4 rows" in out and "Item " in out
+
+    assert cli.main(["query", "SELECT count(*) AS n FROM things"]) == 0
+    out, _ = out_err(capsys)
+    assert out.startswith("Tables used: things\n") and "4" in out
+
+    dest = tmp_path / "t.csv"
+    assert cli.main(["export", "things", "--csv", str(dest)]) == 0
+    assert "exported 4 rows as csv" in capsys.readouterr().out and dest.is_file()
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    assert cli.main(["remove", "things"]) == 0
+    out, _ = out_err(capsys)
+    assert "removed settings" in out and "kept its data" in out and not apis.exists("things")
+    assert cli.main(["data", "things"]) == 1  # no settings any more: says so
+    assert "no saved API named 'things'" in capsys.readouterr().err
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    assert cli.main(["remove", "things"]) == 0
+    assert "deleted its table" in capsys.readouterr().out
+    assert cli.main(["remove", "things"]) == 1
 
 
-def test_run_unknown_source(cfg_ready, capsys):
-    assert cli.main(["run", "nope"]) == 1
-    assert "unknown source" in capsys.readouterr().err
-
-
-def test_bad_pages_rejected(cfg_ready, capsys):
-    try:
-        cli.main(["run", "breweries", "--pages", "0"])
-    except SystemExit as e:
-        assert e.code == 2
-    else:
-        raise AssertionError("expected argparse exit")
-
-
-def test_run_then_query(cfg_ready, api, make_brewery, capsys):
-    api.script = [(200, [make_brewery(1), make_brewery(1), make_brewery(2, extra_field="x")]), (200, [])]
-    assert cli.main(["run", "breweries", "--pages", "3"]) == 0
-    assert "2 new, 0 updated" in capsys.readouterr().out
-    api.requests.clear()  # script position follows the request count
-    assert cli.main(["run", "breweries", "--pages", "3"]) == 0
-    assert "0 new, 2 updated" in capsys.readouterr().out
-
-    assert cli.main(["query", "SELECT count(*) AS n FROM breweries"]) == 0
-    out = capsys.readouterr().out
-    assert "n" in out and "2" in out
-
-
-def test_default_pages_used(cfg_ready, api, make_brewery):
-    api.script = [(200, [make_brewery(1)])]  # never empty: page count decides
-    assert cli.main(["run", "breweries"]) == 0
-    assert len(api.requests) == cfg_ready.default_pages
-
-
-def test_run_403_exit_code(cfg_ready, api, capsys):
-    api.script = [(403, {})]
-    assert cli.main(["run", "breweries", "--pages", "1"]) == 1
-    assert "403 Forbidden" in capsys.readouterr().err
-
-
-def test_query_no_db(cfg_ready, capsys):
-    assert cli.main(["query", "SELECT 1"]) == 1
-    assert "no database yet" in capsys.readouterr().err
-
-
-def test_query_bad_sql_and_read_only(cfg_ready, api, make_brewery, capsys):
-    api.script = [(200, [make_brewery(1)]), (200, [])]
-    cli.main(["run", "breweries", "--pages", "1"])
+def test_remove_without_an_answer_keeps_data(cfg_ready, site, capsys, monkeypatch):
+    site.route = paged([item(1)], per_page=5)
+    cli.main(["save", "things", site.url()])
+    cli.main(["run", "things", "--pages", "1"])
     capsys.readouterr()
-    assert cli.main(["query", "SELEKT nope"]) == 1
-    assert "query failed" in capsys.readouterr().err
-    assert cli.main(["query", "DROP TABLE breweries"]) == 1
-    assert "query failed" in capsys.readouterr().err
-    con = duckdb.connect(str(cfg_ready.db_path), read_only=True)
-    assert con.execute("SELECT count(*) FROM breweries").fetchone()[0] == 1
+
+    def no_tty(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_tty)
+    assert cli.main(["remove", "things"]) == 0
+    assert "kept its data" in capsys.readouterr().out and config.load_config().db_path.is_file()
+
+
+def test_errors_name_the_api_and_exit_1(cfg_ready, site, capsys):
+    assert cli.main(["save", "Bad Name", site.url()]) == 1
+    assert "not a valid API name" in capsys.readouterr().err
+    assert cli.main(["run", "nope"]) == 1
+    assert "no saved API named 'nope'" in capsys.readouterr().err
+    site.route = lambda req: Resp({}, status=404)
+    assert cli.main(["save", "gone", site.url()]) == 1
+    assert "Nothing saved for API 'gone'" in capsys.readouterr().err
+    assert cli.main(["query", "SELECT 1"]) == 1
+    assert "no database yet" in capsys.readouterr().err
+
+
+def test_bad_arguments(cfg_ready):
+    for argv in (["run", "x", "--pages", "0"], ["export", "x"], ["export", "x", "--csv", "--json"], ["save", "x", "u", "--pages", "9"]):
+        with pytest.raises(SystemExit) as e:
+            cli.main(argv)
+        assert e.value.code == 2
+
+
+def test_secret_header_never_printed_or_saved(cfg_ready, site, capsys):
+    site.route = paged([item(1)], per_page=5)
+    assert cli.main(["save", "k", site.url(), "--header", "X-API-Key: hunter2hunter2"]) == 0
+    out, err = out_err(capsys)
+    assert "hunter2" not in out + err and "X-API-Key" in out and "not saved" in out
+    assert cli.main(["run", "k"]) == 1
+    assert "Phase 3b" in capsys.readouterr().err

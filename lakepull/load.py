@@ -1,4 +1,3 @@
-import logging
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7,9 +6,7 @@ from typing import NamedTuple
 import duckdb
 
 from lakepull import schema
-from lakepull.schema import Column
-
-logger = logging.getLogger(__name__)
+from lakepull.schema import INGESTED_AT, Column
 
 
 class Loaded(NamedTuple):
@@ -18,10 +15,39 @@ class Loaded(NamedTuple):
     parquet: Path | None
 
 
+class TableInfo(NamedTuple):
+    columns: dict[str, str]  # column -> type, in table order
+    key: str | None  # primary-key column, if the table has one
+
+
 def parquet_path(lake_dir: Path, source: str, now: datetime) -> Path:
     """Hive-partitioned by UTC date; timestamp plus random id keeps names unique."""
     part = lake_dir / source / f"year={now:%Y}" / f"month={now:%m}" / f"day={now:%d}"
     return part / f"batch_{now:%Y%m%d_%H%M%S}_{secrets.token_hex(4)}.parquet"
+
+
+def inspect(db_path: Path, table: str) -> TableInfo | None:
+    """Columns and primary key of `table`, or None when the database or table does not exist."""
+    if not db_path.is_file():
+        return None
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        cols = con.execute(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position",
+            [table],
+        ).fetchall()
+        if not cols:
+            return None
+        pk = con.execute(
+            "SELECT constraint_column_names FROM duckdb_constraints() "
+            "WHERE schema_name = 'main' AND table_name = ? AND constraint_type = 'PRIMARY KEY'",
+            [table],
+        ).fetchone()
+    finally:
+        con.close()
+    key = pk[0][0] if pk and len(pk[0]) == 1 else None
+    return TableInfo(dict(cols), key)
 
 
 def upsert(
@@ -32,18 +58,18 @@ def upsert(
     columns: list[Column],
     rows: list[tuple],
 ) -> Loaded:
-    """Upsert rows (already de-duplicated by id) and write the same rows to Parquet.
+    """Upsert rows (already de-duplicated on the key) and write the same rows to Parquet.
 
-    Both happen inside one transaction, so a failed Parquet write rolls back the DB.
+    `columns` are the columns the rows have, key first. The table is created if missing and gets
+    any columns it lacks. Insert and Parquet write share one transaction, so a failed Parquet
+    write rolls back the DB.
     """
     now = datetime.now(timezone.utc)
-    pk = schema.ident(schema.primary_key(columns))
-    tbl = schema.ident(table)
-    cols = [schema.ident(n) for n in schema.insert_columns(columns)]
-    cols_sql = ", ".join(cols)
-    set_sql = ", ".join(
-        f"{schema.ident(n)} = EXCLUDED.{schema.ident(n)}" for n in schema.update_columns(columns)
-    )
+    key, tbl = columns[0], schema.ident(table)
+    names = [c.name for c in columns] + [INGESTED_AT.name]
+    cols_sql = ", ".join(schema.ident(n) for n in names)
+    set_sql = ", ".join(f"{schema.ident(n)} = EXCLUDED.{schema.ident(n)}" for n in names[1:])
+    pk = schema.ident(key.name)
     path = parquet_path(lake_dir, source, now)
     path.parent.mkdir(parents=True, exist_ok=True)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -51,11 +77,17 @@ def upsert(
     full_rows = [(*r, now) for r in rows]
     con = duckdb.connect(str(db_path))
     try:
-        con.execute(schema.build_ddl(table, columns))
+        con.execute(schema.build_ddl(table, [*columns, INGESTED_AT]))
+        have = {r[0] for r in con.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'main' AND table_name = ?", [table]
+        ).fetchall()}
+        for c in columns:
+            if c.name not in have:
+                con.execute(f"ALTER TABLE {tbl} ADD COLUMN {schema.ident(c.name)} {c.sql_type}")
         con.execute(f"CREATE OR REPLACE TEMP TABLE _stage AS SELECT * FROM {tbl} LIMIT 0")
         # shortcut: row-by-row insert into staging; switch to Arrow/DataFrame past ~1e5 rows.
         con.executemany(
-            f"INSERT INTO _stage ({cols_sql}) VALUES ({', '.join('?' * len(cols))})", full_rows
+            f"INSERT INTO _stage ({cols_sql}) VALUES ({', '.join('?' * len(names))})", full_rows
         )
         updated = con.execute(
             f"SELECT count(*) FROM _stage WHERE {pk} IN (SELECT {pk} FROM {tbl})"

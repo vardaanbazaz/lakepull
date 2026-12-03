@@ -35,19 +35,30 @@ Exit codes of `probe`:
 
 Header values (and `?api_key=...` address parameters) are never printed or saved when the name contains `key`, `token`, `secret`, `password`, `authorization` or `cookie`, or when the value looks like a key: a known prefix (`sk_`, `pk_`, `ghp_`, `github_pat_`, `AKIA`, `xox`, `Bearer`) or 32 or more unbroken letters and digits. The copy-paste code reads them from environment variables. A short or oddly shaped key under an innocent name would still show.
 
-## Commands
+## Saved APIs
+
+Every table, report and query belongs to a named API you saved.
 
 ```
-lakepull init                  # create the config file and data folder
-lakepull sources               # list available sources
-lakepull run breweries         # fetch, upsert into DuckDB, write Parquet
-lakepull run breweries --pages 2
-lakepull query "SELECT state, count(*) AS n FROM breweries GROUP BY state ORDER BY n DESC LIMIT 5"
+lakepull save cats https://catfact.ninja/facts     # probe it, show the verdict, save the settings
+lakepull list                                      # saved APIs: URL, last run, row count
+lakepull show cats                                 # the saved settings and the path of the latest report
+lakepull run cats --pages 2                        # pull into the DuckDB table "cats" + a Parquet snapshot
+lakepull data cats --limit 5                       # first rows of that table
+lakepull query "SELECT count(*) FROM cats"         # read-only SQL; the output starts with the tables it used
+lakepull export cats --csv                         # or --json / --parquet; optional file or folder after it
+lakepull remove cats                               # deletes the settings; asks before deleting data
 ```
 
-`run`, `query` and `probe` create the config and the data folder on first use, so `init` is optional.
+`save` takes the same `--header` and `--pages` options as `probe`. Names are lowercase letters, digits and underscores, starting with a letter (at most 40 characters); the name is also the table name.
 
-`run` fetches `default_pages` pages (from the config) when `--pages` is not given. `query` opens the database read-only.
+- **Settings file:** `<config folder>/apis/<name>.toml` (Linux: `~/.config/lakepull/apis/`): address, non-secret headers, where the records are, how paging works, the detected fields and types, and the primary key. Secrets are never written: secret headers and `?api_key=`-style parameters are left out (only their names are kept), so an API that needs a key cannot be run until key support arrives (Phase 3b).
+- **Rows:** `run` updates rows that match on the primary key (an `id`, `_id`, `uuid` or `guid` field that was never empty in the probe). Without one it matches on a hash of the whole record, so identical records are stored once and a changed record is added as a new row.
+- **Fields:** a nested object becomes columns one level deep (`address.city` is `address_city`); anything deeper, and lists, are stored as JSON text. If a later run finds new fields, columns are added and `run` says so. Old values are never overwritten with NULL because a field is missing. A value that does not fit its column's type is stored as NULL and counted in a warning.
+- **Example:** `breweries` (OpenBreweryDB) is saved the first time you use it, by the same logic as `save`. Data already in a `breweries` table keeps working.
+- `export` never overwrites a file you name. Without a path it writes `<data folder>/exports/<name>.<format>`, replacing an earlier export.
+
+`run`, `query`, `probe` and the commands above create the config and the data folder on first use, so `init` is optional. `run` fetches `default_pages` pages (from the config) when `--pages` is not given. `query` opens the database read-only.
 
 ## Where files live
 
@@ -57,7 +68,9 @@ Locations come from `platformdirs`.
 | --- | --- |
 | Config | `~/.config/lakepull/config.toml` |
 | DuckDB file | `~/.local/share/lakepull/lakepull.duckdb` |
-| Parquet | `~/.local/share/lakepull/lake/<source>/year=YYYY/month=MM/day=DD/batch_<timestamp>_<id>.parquet` |
+| Parquet | `~/.local/share/lakepull/lake/<name>/year=YYYY/month=MM/day=DD/batch_<timestamp>_<id>.parquet` |
+| Reports | `~/.local/share/lakepull/reports/<name>/` (from `save`), `reports/` (from `probe`) |
+| Exports | `~/.local/share/lakepull/exports/` |
 
 The `year=/month=/day=` folders use UTC dates, not your local date.
 
@@ -69,4 +82,4 @@ The config is TOML. `lakepull init` writes it with the defaults and never overwr
 
 ## API keys
 
-The current source needs no key. Sources that need one will read it only from an environment variable or a `.env` file, never from the config file.
+The built-in example needs no key. APIs that need one will read it only from an environment variable or a `.env` file, never from the config file or a saved API's settings (Phase 3b).

@@ -121,11 +121,11 @@ def to_markdown(r: ProbeResult) -> str:
     return "\n".join(out) + "\n"
 
 
-def save_markdown(data_dir: Path, r: ProbeResult) -> Path:
-    """Write the Markdown report to <data_dir>/reports/ and return its path."""
+def save_markdown(data_dir: Path, r: ProbeResult, subdir: str | None = None) -> Path:
+    """Write the Markdown report to <data_dir>/reports/[subdir/] and return its path."""
     parts = urlsplit(r.url)
     slug = re.sub(r"[^A-Za-z0-9]+", "-", f"{parts.hostname or 'url'}{parts.path}").strip("-")[:60] or "probe"
-    folder = data_dir / "reports"
+    folder = data_dir / "reports" / subdir if subdir else data_dir / "reports"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{slug}_{datetime.now().strftime('%Y%m%d-%H%M%S-%f')[:-3]}.md"
     path.write_text(to_markdown(r), encoding="utf-8")

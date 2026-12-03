@@ -2,6 +2,13 @@
 
 Newest first.
 
+### 2026-12-04 — Phase 3a: saved APIs, dynamic columns, one engine layer
+- **Decision:** (1) `engine.py` holds all logic as functions returning dataclasses and never printing; `cli.py` parses and prints, Phase 4's TUI will call the same functions. (2) A saved API is `<config dir>/apis/<name>.toml`, written by hand (no TOML-writing dependency), holding no secrets: secret headers and query parameters are dropped and only their names kept under `[auth]`. `run` refuses an API with such names before sending anything. (3) The table, Parquet folder and report folder are all named after the API. (4) Last run and row count are read from the table (`max(ingested_at)`, `count(*)`), not stored. (5) Columns are decided at run time: an existing table's types win, new columns get BIGINT/DOUBLE/BOOLEAN/VARCHAR from the fetched values; the saved field list is the probe's view when saved and is not updated by `run`. (6) Only columns present in a batch are written, so a missing field never overwrites old data with NULL. (7) New fields: `ALTER TABLE ADD COLUMN` before the upsert, reported. (8) Primary key = top-level `id`, `_id`, `uuid` or `guid`, never empty in the probe sample, text or integer; otherwise a `record_hash` column (SHA-256 of the canonical JSON of the raw record) is the key. For an existing table its own key wins. (9) One level of objects is flattened (`address_city`), deeper values and lists are JSON text; column names are lowercased and cleaned, collisions get `_2`. (10) A fetch error after page 1 keeps the pages already fetched and says so; on page 1 it raises. A repeated page stops paging. (11) `breweries` is a built-in address saved by the normal save logic on first use of `run`/`show`; `data`/`export`/`list` never touch the network for it. The `sources` command and `sources/` package were removed. (12) `query` finds the tables it used with DuckDB's own parser (`json_serialize_sql`), falling back to a word search for non-SELECT statements. (13) `remove` asks before deleting data and treats no answer as "no"; it never deletes exported files. `export` refuses to overwrite a path the user named. (14) Names must start with a letter.
+- **Why:** Requested: every report, table and query belongs to a named API; Phase 4 needs a UI-independent layer. The no-secrets rule and refusing to run keyed APIs avoid a half-working state until Phase 3b. Run-time types and "present columns only" keep existing data intact (the old breweries table, with DOUBLE longitude, loads strings like "1.5" into it). A hash key is the only way to de-duplicate APIs like catfact.ninja and pokeapi that have no id. Starting with a letter keeps names usable as unquoted SQL table names.
+- **Alternatives considered:** A TOML library for writing (a new dependency for flat data); storing run stats in the settings file or a runs table (second source of truth to keep in sync); trusting probe types at run time (a later page with a string in an integer column would lose data; run-time inference with a report is safer); widening column types automatically (needs `ALTER COLUMN TYPE`, awkward on a table with a primary key); regex only to find tables in a query (matches words inside strings and column names); refusing a built-in's offline use (breaks "existing data keeps working"); `--force` for `save` (not requested; `remove` then `save` does it).
+- **Tradeoff accepted:** A value that does not fit the column type becomes NULL (counted and warned, but lost). Column-name collisions are numbered by order of appearance, which can differ between records. The saved field list can go stale. Rows come back in no guaranteed order from `data` and `export`. The response body of `run` has no size cap (probe has one). An API whose `id` is not unique in practice loses rows to "last wins" (warned). `save` of a name that exists is refused.
+- **Source:** `made-now`
+
 ### 2026-12-04 — Record list: prefer known names, skip pagination links
 - **Decision:** `analyze.find_records` ranks candidate lists: not link-like first, then known record names (data, results, items...), then largest. Link-like = under `links/pagination/meta/...` or objects with only url/href/label/active/page/rel/title fields. A note names all lists found and the one used.
 - **Why:** catfact.ninja (Laravel) has `links` as long as `data`; "largest list wins" picked the links.
@@ -107,14 +114,14 @@ Newest first.
 - **Tradeoff accepted:** `run` and `query` fail until the user has run `init`. `sources` and `init` work without a config.
 - **Source:** `made-now`
 
-### 2026-12-03 — No pandas, no pyarrow: plain tuples and DuckDB for Parquet
+### 2026-12-03 — No pandas, no pyarrow: plain tuples and DuckDB for Parquet (still true; per-column types now come from the table or the fetched values)
 - **Decision:** Records become tuples in schema order. Each column's `sql_type` drives coercion (`DOUBLE` to float, others to stripped text). DuckDB writes Parquet.
 - **Why:** The old code needed pandas and pyarrow only to carry rows between steps. Dropping both removes two large dependencies and the memory they cost.
 - **Alternatives considered:** Keep pandas DataFrames (the old design; heavy for a CLI installed with pipx).
 - **Tradeoff accepted:** No DataFrame conveniences in transform. New column types need a branch in `schema.coerce`.
 - **Source:** `made-now`
 
-### 2026-12-03 — Source layout: one module per source, dict registry, no base class
+### 2026-12-03 — Source layout: one module per source, dict registry, no base class (Superseded by "Phase 3a: saved APIs, dynamic columns, one engine layer")
 - **Decision:** `lakepull/sources/<name>.py` defines `NAME`, `TABLE`, `COLUMNS`, `fetch(session, pages, timeout)`. `sources/__init__.py` holds a plain dict registry.
 - **Why:** Requested. A base class designed from one source would be a guess; extract it once three real sources exist.
 - **Alternatives considered:** Abstract base class now; plugin entry points.

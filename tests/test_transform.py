@@ -1,46 +1,64 @@
-import logging
-
-from lakepull.sources.breweries import COLUMNS
-from lakepull.transform import transform
-
-NAMES = [c.name for c in COLUMNS]
+from lakepull import schema
+from lakepull.transform import flatten, record_hash, transform
 
 
-def row_dict(row):
-    return dict(zip(NAMES, row))
+def names(t):
+    return [c.name for c in t.columns]
 
 
-def test_coerces_by_sql_type_and_strips():
-    res = transform([{"id": "a", "name": "  X ", "longitude": "2.5", "latitude": "bad", "phone": ""}], COLUMNS)
-    r = row_dict(res.rows[0])
-    assert r["name"] == "X"
-    assert r["longitude"] == 2.5
-    assert r["latitude"] is None
-    assert r["phone"] is None
+def test_flatten_one_level_deeper_and_lists_become_json_values():
+    flat = flatten({"id": 1, "address": {"city": "X", "geo": {"lat": 1}}, "tags": ["a"], "empty": {}})
+    assert flat == {"id": 1, "address_city": "X", "address_geo": {"lat": 1}, "tags": ["a"], "empty": {}}
 
 
-def test_drops_rows_without_id_and_counts(caplog):
-    caplog.set_level(logging.WARNING)
-    res = transform([{"id": None}, {"name": "no id"}, {"id": "  "}, {"id": "ok"}], COLUMNS)
-    assert [row_dict(r)["id"] for r in res.rows] == ["ok"]
-    assert res.dropped_no_id == 3
-    assert "dropped 3" in caplog.text
+def test_column_names_cleaned_and_made_unique_and_reserved_names_avoided():
+    flat = flatten({"Brand Name": 1, "brand-name": 2, "2fa": 3, "ingested_at": 4, "record_hash": 5})
+    assert list(flat) == ["brand_name", "brand_name_2", "f_2fa", "ingested_at_2", "record_hash_2"]
 
 
-def test_dedups_within_batch_last_wins():
-    res = transform([{"id": "a", "name": "old"}, {"id": "a", "name": "new"}], COLUMNS)
-    assert len(res.rows) == 1
-    assert row_dict(res.rows[0])["name"] == "new"
-    assert res.duplicates == 1
+def test_json_text_for_nested_values():
+    t = transform([{"id": 1, "tags": ["a", "b"], "geo": {"x": {"y": 1}}}], "id", {})
+    row = dict(zip(names(t), t.rows[0]))
+    assert row["tags"] == '["a","b"]'
+    assert row["geo_x"] == '{"y":1}'
 
 
-def test_logs_ignored_fields(caplog):
-    caplog.set_level(logging.WARNING)
-    res = transform([{"id": "a", "brand_new": 1}, {"id": "b", "other": 2}], COLUMNS)
-    assert res.ignored_fields == ["brand_new", "other"]
-    assert "brand_new, other" in caplog.text
+def test_types_inferred_from_values_and_existing_table_types_win():
+    t = transform([{"id": 1, "n": 2, "f": 1.5, "m": 2, "ok": True, "s": "x"}, {"id": 2, "n": 3, "f": 2, "m": 2.5, "ok": False, "s": "y"}], "id", {})
+    assert {c.name: c.sql_type for c in t.columns} == {"id": "BIGINT", "n": "BIGINT", "f": "DOUBLE", "m": "DOUBLE", "ok": "BOOLEAN", "s": "VARCHAR"}
+    t = transform([{"id": "a", "n": "7"}], "id", {"id": "VARCHAR", "n": "DOUBLE"})
+    assert t.rows == [("a", 7.0)]
 
 
-def test_nested_values_become_null():
-    res = transform([{"id": "a", "name": {"x": 1}}], COLUMNS)
-    assert row_dict(res.rows[0])["name"] is None
+def test_bad_values_become_null_and_are_counted():
+    t = transform([{"id": 1, "n": 1}, {"id": 2, "n": "oops"}, {"id": 3, "n": 2.5}], "id", {"id": "BIGINT", "n": "BIGINT"})
+    assert [r[1] for r in t.rows] == [1, None, None]
+    assert t.bad_values == {"n": 2}
+
+
+def test_rows_without_key_dropped_and_counted_duplicates_last_wins():
+    t = transform([{"id": None}, {"name": "x"}, {"id": "  "}, {"id": "a", "v": 1}, {"id": "a", "v": 2}, "junk"], "id", {})
+    assert t.rows == [("a", None, 2)]
+    assert (t.dropped_no_key, t.duplicates, t.not_objects) == (3, 1, 1)
+
+
+def test_hash_key_when_no_primary_key():
+    t = transform([{"fact": "a"}, {"fact": "a"}, {"fact": "b"}], None, {})
+    assert names(t) == ["record_hash", "fact"]
+    assert len(t.rows) == 2 and t.duplicates == 1
+    assert t.rows[0][0] == record_hash({"fact": "a"})
+    assert record_hash({"a": 1, "b": 2}) == record_hash({"b": 2, "a": 1})
+
+
+def test_only_columns_in_batch_are_returned():
+    t = transform([{"id": 1, "a": "x"}], "id", {"id": "BIGINT", "a": "VARCHAR", "gone": "VARCHAR"})
+    assert names(t) == ["id", "a"]
+
+
+def test_coerce_edge_cases():
+    assert schema.coerce(" x ", "VARCHAR") == "x"
+    assert schema.coerce("", "VARCHAR") is None
+    assert schema.coerce(True, "VARCHAR") == "true"
+    assert schema.coerce(9007199254740993, "BIGINT") == 9007199254740993
+    assert schema.coerce("5.0", "BIGINT") == 5
+    assert schema.coerce("true", "BOOLEAN") is True

@@ -1,0 +1,494 @@
+"""All lakepull logic. Plain functions that return data and never print: the CLI (and later the TUI) call these.
+
+Every error is a `LakepullError` that names the API and says what to do next.
+"""
+
+import json
+import re
+import shutil
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import duckdb
+import requests
+
+from lakepull import apis, http, load, paginate, probe, report, schema, transform
+from lakepull.analyze import dig
+from lakepull.apis import SavedApi, check_name
+from lakepull.config import Config
+from lakepull.errors import LakepullError
+from lakepull.redact import is_secret, split_secret_params
+
+# Created on first use by the same logic as `lakepull save`.
+BUILTIN = {"breweries": "https://api.openbrewerydb.org/v1/breweries"}
+KEY_NAMES = ("id", "_id", "uuid", "guid")
+MAX_QUERY_ROWS = 1000
+EXPORT_FORMATS = {"csv": "(FORMAT CSV, HEADER)", "json": "(FORMAT JSON, ARRAY true)", "parquet": "(FORMAT PARQUET)"}
+
+
+class NotSaved(LakepullError):
+    """`save` stopped without writing anything. `.probe` holds what the probe found."""
+
+    def __init__(self, message: str, result: probe.ProbeResult):
+        super().__init__(message)
+        self.probe = result
+
+
+# ---------- save ----------
+
+
+@dataclass
+class SaveResult:
+    api: SavedApi
+    probe: probe.ProbeResult
+    path: Path
+    report_path: Path
+    removed_secrets: list[str]  # names of secret parameters/headers that were NOT saved
+
+
+def _sql_type(probe_type: str) -> str:
+    kinds = set(probe_type.split("/")) - {"null"}
+    if kinds == {"integer"}:
+        return "BIGINT"
+    if kinds and kinds <= {"integer", "number"}:
+        return "DOUBLE"
+    if kinds == {"boolean"}:
+        return "BOOLEAN"
+    return "VARCHAR"
+
+
+def columns_from_probe(fields: list[dict]) -> list[dict]:
+    """Probe fields -> the columns `run` will make: one level of objects flattened, the rest JSON text."""
+    names = {f["name"] for f in fields}
+    out: list[dict] = []
+    taken: set[str] = set()
+    for f in fields:
+        parts = f["name"].split(".")
+        if len(parts) > 2 or (len(parts) == 1 and f["type"] == "object" and any(n.startswith(f["name"] + ".") for n in names)):
+            continue  # inside a JSON column / replaced by its child columns
+        col = transform.unique_name("_".join(parts), taken)
+        taken.add(col)
+        out.append({"name": col, "type": _sql_type(f["type"])})
+    return out
+
+
+def _pick_key(fields: list[dict]) -> str | None:
+    """An `id`-like top-level field that is never empty in the sample and is text or whole numbers."""
+    top = {f["name"]: f for f in fields if "." not in f["name"]}
+    for cand in KEY_NAMES:
+        f = top.get(cand)
+        if f and f["empty_count"] == 0 and f["type"] in ("integer", "string"):
+            return schema.sanitize_name(cand)
+    return None
+
+
+def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe) -> SaveResult:
+    check_name(name)
+    if apis.exists(name):
+        raise LakepullError(
+            f"API {name!r} is already saved ({apis.api_file(name)}). "
+            f"To replace it run `lakepull remove {name}` first, or pick another name."
+        )
+    url = url.strip()
+    if "@" in urlsplit(url).netloc:
+        raise LakepullError(f"API {name!r}: the address contains a username or password, which lakepull never stores. Remove it from the address.")
+    headers = list(headers)
+    clean_url, secret_params = split_secret_params(url)
+    result = probe_fn(url, headers, pages)
+    if not result.ok:
+        raise NotSaved(f"Nothing saved for API {name!r}. {result.verdict}", result)
+    if result.records["kind"] != "list" or not result.fields:
+        raise NotSaved(
+            f"Nothing saved for API {name!r}: this address returns {result.records['kind']}, not a list of records "
+            f"with fields. Look in the API's documentation for the address that lists the items, then try again.",
+            result,
+        )
+    secret_headers = [n for n, v in headers if is_secret(n, v)]
+    fields = columns_from_probe(result.fields)
+    pag = result.pagination
+    api = SavedApi(
+        name=name,
+        url=clean_url,
+        saved_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        records_path=list(result.records["path"]),
+        headers={n: v for n, v in headers if not is_secret(n, v)},
+        pagination={k: pag.get(k) for k in ("style", "confidence", "via", "param", "next_key", "next_is_url")},
+        fields=fields,
+        primary_key=_pick_key(result.fields),
+        auth={"needed": result.auth.get("needed", "no"), "header_names": secret_headers, "query_params": secret_params},
+    )
+    path = apis.write(api)
+    report_path = report.save_markdown(cfg.data_dir, result, subdir=name)
+    return SaveResult(api, result, path, report_path, [*secret_headers, *secret_params])
+
+
+def get_api(cfg: Config, name: str, notes: list[str] | None = None, probe_fn=probe.probe) -> SavedApi:
+    """Load a saved API; the built-in example is saved first if this is its first use."""
+    check_name(name)
+    if not apis.exists(name) and name in BUILTIN:
+        try:
+            save_api(cfg, name, BUILTIN[name], probe_fn=probe_fn)
+        except LakepullError as err:
+            raise LakepullError(
+                f"API {name!r} is a built-in example that is saved on first use, and that failed: {err} "
+                "Check your internet connection, then run the command again."
+            ) from err
+        if notes is not None:
+            notes.append(f"Saved the built-in example API {name!r} ({BUILTIN[name]}).")
+    return apis.load(name)
+
+
+def unsaved_builtins() -> list[str]:
+    return [n for n in BUILTIN if not apis.exists(n)]
+
+
+# ---------- run ----------
+
+
+@dataclass
+class RunResult:
+    name: str
+    pages: int
+    fetched: int
+    new: int = 0
+    updated: int = 0
+    parquet: Path | None = None
+    key: str = ""  # the column rows are matched on
+    key_is_hash: bool = False
+    added_columns: list[str] = field(default_factory=list)
+    dropped_no_key: int = 0
+    not_objects: int = 0
+    duplicates: int = 0
+    bad_values: dict = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+
+def _fail(api: SavedApi, what: str, nxt: str) -> LakepullError:
+    return LakepullError(f"API {api.name!r}: {what} {nxt}")
+
+
+def _get(session, api: SavedApi, url: str, timeout: float):
+    headers = {"Accept": "application/json", **{k: v for k, v in api.headers.items() if k.lower() != "user-agent"}}
+    try:
+        resp = session.get(url, headers=headers, timeout=timeout)
+    except requests.RequestException as err:
+        raise _fail(api, f"the request to {url} failed ({type(err).__name__}: {str(err)[:150]}).", "Check your internet connection and the address in `lakepull show " + api.name + "`, then run again.") from err
+    s = resp.status_code
+    if s in (401, 403):
+        raise _fail(api, f"the server refused access ({s}) at {url}.", "It probably needs a key, which lakepull cannot store yet (Phase 3b), or it blocks this client. Run `lakepull probe` on the address to see what it says.")
+    if s == 404:
+        raise _fail(api, f"nothing found (404) at {url}.", f"The API may have moved. Check its documentation, then save it again with `lakepull remove {api.name}` and `lakepull save {api.name} <new url>`.")
+    if s == 429:
+        wait = resp.headers.get("Retry-After")
+        raise _fail(api, "the API says too many requests (429).", f"Wait {wait + ' seconds' if wait and wait.isdigit() else 'a few minutes'}, then run again, maybe with fewer --pages.")
+    if not resp.ok:
+        raise _fail(api, f"the server answered HTTP {s} for {url} (after retries).", "Wait a few minutes and run again. If it keeps failing, check the API's status page.")
+    try:
+        return resp.json(), resp.links
+    except ValueError as err:
+        raise _fail(api, f"the answer from {url} is not valid JSON.", f"The API may have changed. Run `lakepull probe {url}` to see what it returns.") from err
+
+
+def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str]) -> tuple[list, int]:
+    """Follow the saved pagination for up to `pages` pages. Returns (records, pages fetched)."""
+    session = http.make_session(cfg.max_retries)
+    p = api.pagination
+    hint = {"style": p.get("style", "none"), "via": p.get("via"), "param": p.get("param"), "next_key": p.get("next_key"), "next_is_url": bool(p.get("next_is_url"))}
+    records: list = []
+    n, url = 0, api.url
+    while True:
+        try:
+            data, links = _get(session, api, url, cfg.timeout)
+        except LakepullError as err:
+            if n == 0:
+                raise
+            notes.append(f"Stopped after page {n}: {err} The {n} page(s) fetched were still saved; run again to retry.")
+            break
+        recs = dig(data, api.records_path) if api.records_path else data
+        if not isinstance(recs, list):
+            if n == 0:
+                where = f"at {'.'.join(api.records_path)!r}" if api.records_path else "at the top level"
+                raise _fail(api, f"expected a list of records {where}, but the answer holds {type(recs).__name__}.", f"The API may have changed. Run `lakepull probe {api.url}` to see what it returns now.")
+            notes.append(f"Stopped after page {n}: page {n + 1} did not hold a list of records.")
+            break
+        if not recs:
+            if n == 0:
+                notes.append("The API returned an empty list, so there was nothing to load.")
+            break
+        if n and not paginate.differs(records, recs):
+            notes.append(f"Stopped after page {n}: page {n + 1} held nothing new (the API may ignore its paging parameter).")
+            break
+        records.extend(recs)
+        n += 1
+        if n >= pages or hint["style"] == "none":
+            break
+        nxt = paginate.next_url(hint, url, links, data, len(recs))
+        if nxt is None:
+            break
+        url = nxt
+    return records, n
+
+
+def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.probe) -> RunResult:
+    notes: list[str] = []
+    api = get_api(cfg, name, notes, probe_fn)
+    if api.secret_names:
+        raise _fail(
+            api,
+            f"it needs secret value(s) ({', '.join(api.secret_names)}) that lakepull does not store yet.",
+            "Key support arrives in Phase 3b; until then only APIs without a key can be run.",
+        )
+    pages = pages if pages is not None else cfg.default_pages
+    records, n_pages = fetch_records(cfg, api, pages, notes)
+    result = RunResult(name, n_pages, len(records), notes=notes)
+    if not records:
+        return result
+
+    try:
+        info = load.inspect(cfg.db_path, name)
+        if info and info.key is None:
+            raise _fail(api, f"the table {name!r} in the database has no primary key, so lakepull cannot update it.", f"Rename or drop that table (`lakepull remove {name}` asks before deleting), then run again.")
+        key = (info.key if info else api.primary_key) or None
+        if key == schema.HASH_COLUMN:
+            key = None
+        t = transform.transform(records, key, info.columns if info else {})
+        result.key, result.key_is_hash = t.columns[0].name, key is None
+        result.added_columns = [c.name for c in t.columns if info and c.name not in info.columns]
+        result.dropped_no_key, result.not_objects = t.dropped_no_key, t.not_objects
+        result.duplicates, result.bad_values = t.duplicates, t.bad_values
+        if not t.rows:
+            raise _fail(api, f"none of the {len(records)} fetched records had a usable {result.key!r} value, so nothing was written.", f"The API may have changed. Run `lakepull probe {api.url}` and save it again.")
+        loaded = load.upsert(cfg.db_path, cfg.lake_dir, name, name, t.columns, t.rows)
+    except duckdb.Error as err:
+        raise _fail(api, f"could not write to the database ({err}).", "If another lakepull command is running, wait for it to finish and run again.") from err
+    result.new, result.updated, result.parquet = loaded
+    return result
+
+
+# ---------- list / show ----------
+
+
+@dataclass
+class ApiSummary:
+    name: str
+    url: str
+    last_run: datetime | None  # newest ingested_at in its table
+    rows: int | None  # None: never run
+
+
+def list_apis(cfg: Config) -> list[ApiSummary]:
+    out = []
+    con = None
+    try:
+        if cfg.db_path.is_file():
+            con = duckdb.connect(str(cfg.db_path), read_only=True)
+        for name in apis.names():
+            api = apis.load(name)
+            rows = last = None
+            if con:
+                try:
+                    rows, last = con.execute(f"SELECT count(*), max(ingested_at) FROM {schema.ident(name)}").fetchone()
+                except duckdb.CatalogException:
+                    pass
+            out.append(ApiSummary(name, api.url, last, rows))
+    except duckdb.Error as err:
+        raise LakepullError(f"could not read the database ({err}). If another lakepull command is running, wait for it to finish and try again.") from err
+    finally:
+        if con:
+            con.close()
+    return out
+
+
+def latest_report(cfg: Config, name: str) -> Path | None:
+    folder = cfg.data_dir / "reports" / check_name(name)
+    files = sorted(folder.glob("*.md")) if folder.is_dir() else []
+    return files[-1] if files else None
+
+
+@dataclass
+class ShowResult:
+    api: SavedApi
+    path: Path
+    report_path: Path | None
+    notes: list[str]
+
+
+def show_api(cfg: Config, name: str, probe_fn=probe.probe) -> ShowResult:
+    notes: list[str] = []
+    api = get_api(cfg, name, notes, probe_fn)
+    return ShowResult(api, apis.api_file(name), latest_report(cfg, name), notes)
+
+
+# ---------- data / query / export ----------
+
+
+def _require_table(cfg: Config, name: str) -> None:
+    check_name(name)
+    if not apis.exists(name) and name not in BUILTIN:
+        apis.load(name)  # raises: no saved API named ...
+    if load.inspect(cfg.db_path, name) is None:
+        raise LakepullError(f"API {name!r} has no data yet. Run `lakepull run {name}` first.")
+
+
+@dataclass
+class Rows:
+    columns: list[str]
+    rows: list[tuple]
+    total: int | None = None  # rows in the table (data) or None
+    truncated: bool = False
+
+
+def get_rows(cfg: Config, name: str, limit: int = 10) -> Rows:
+    _require_table(cfg, name)
+    con = duckdb.connect(str(cfg.db_path), read_only=True)
+    try:
+        tbl = schema.ident(name)
+        cur = con.execute(f"SELECT * FROM {tbl} LIMIT ?", [limit])
+        cols = [d[0] for d in cur.description]
+        rows = cur.fetchall()
+        total = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
+    except duckdb.Error as err:
+        raise LakepullError(f"API {name!r}: could not read its table ({err}).") from err
+    finally:
+        con.close()
+    return Rows(cols, rows, total)
+
+
+@dataclass
+class QueryResult(Rows):
+    tables: list[str] = field(default_factory=list)
+
+
+def _tables_used(con, sql: str, known: set[str]) -> list[str]:
+    """Tables a query reads. Uses DuckDB's own parser for SELECTs, a word search for other statements."""
+    found: set[str] = set()
+    try:
+        tree = json.loads(con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0])
+    except (duckdb.Error, ValueError):
+        tree = {"error": True}
+    if tree.get("error"):
+        words = {w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", sql)}
+        return sorted(known & words)
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("type") == "BASE_TABLE" and node.get("table_name"):
+                found.add(node["table_name"])
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(tree)
+    return sorted(found & known)  # a CTE name is not a table
+
+
+def run_query(cfg: Config, sql: str) -> QueryResult:
+    if not cfg.db_path.is_file():
+        raise LakepullError(f"no database yet at {cfg.db_path}. Save an API with `lakepull save <name> <url>` and run it with `lakepull run <name>` first.")
+    con = duckdb.connect(str(cfg.db_path), read_only=True)
+    try:
+        known = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'").fetchall()}
+        tables = _tables_used(con, sql, known)
+        cur = con.execute(sql)
+        if cur.description is None:
+            return QueryResult([], [], None, False, tables)
+        rows = cur.fetchmany(MAX_QUERY_ROWS + 1)
+        return QueryResult([d[0] for d in cur.description], rows[:MAX_QUERY_ROWS], None, len(rows) > MAX_QUERY_ROWS, tables)
+    except duckdb.Error as err:
+        raise LakepullError(f"query failed: {err}") from err
+    finally:
+        con.close()
+
+
+@dataclass
+class ExportResult:
+    name: str
+    format: str
+    path: Path
+    rows: int
+
+
+def export_api(cfg: Config, name: str, fmt: str, path: Path | None = None) -> ExportResult:
+    _require_table(cfg, name)
+    if fmt not in EXPORT_FORMATS:
+        raise LakepullError(f"unknown export format {fmt!r}. Use one of: {', '.join(EXPORT_FORMATS)}.")
+    ext = f"{name}.{fmt}"
+    if path is None:
+        path = cfg.data_dir / "exports" / ext  # our own folder: re-exporting replaces the file
+    else:
+        path = path / ext if path.is_dir() else path
+        if path.exists():
+            raise LakepullError(f"API {name!r}: {path} already exists and lakepull will not overwrite it. Give a different path, or delete that file first.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(cfg.db_path), read_only=True)
+    try:
+        tbl = schema.ident(name)
+        con.execute(f"COPY (SELECT * FROM {tbl}) TO ? {EXPORT_FORMATS[fmt]}", [str(path)])
+        rows = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
+    except (duckdb.Error, OSError) as err:
+        raise LakepullError(f"API {name!r}: export to {path} failed ({err}). Check that the folder is writable, then try again.") from err
+    finally:
+        con.close()
+    return ExportResult(name, fmt, path, rows)
+
+
+# ---------- remove ----------
+
+
+@dataclass
+class Footprint:
+    settings: Path | None  # the TOML, if it exists
+    table_rows: int | None  # None: no table
+    parquet_dir: Path | None
+    parquet_files: int
+    report_dir: Path | None
+
+
+def footprint(cfg: Config, name: str) -> Footprint:
+    check_name(name)
+    rows = None
+    if load.inspect(cfg.db_path, name):
+        con = duckdb.connect(str(cfg.db_path), read_only=True)
+        try:
+            rows = con.execute(f"SELECT count(*) FROM {schema.ident(name)}").fetchone()[0]
+        finally:
+            con.close()
+    lake, reports = cfg.lake_dir / name, cfg.data_dir / "reports" / name
+    return Footprint(
+        apis.api_file(name) if apis.exists(name) else None,
+        rows,
+        lake if lake.is_dir() else None,
+        sum(1 for _ in lake.rglob("*.parquet")) if lake.is_dir() else 0,
+        reports if reports.is_dir() else None,
+    )
+
+
+def remove_api(cfg: Config, name: str, delete_data: bool = False) -> Footprint:
+    """Delete the settings file; with delete_data also the table, Parquet snapshots and saved reports.
+
+    Returns what existed before. Exported files are never touched.
+    """
+    fp = footprint(cfg, name)
+    has_data = fp.table_rows is not None or fp.parquet_dir or fp.report_dir
+    if not fp.settings and not has_data:
+        apis.load(name)  # raises: no saved API named ...
+    if fp.settings:
+        fp.settings.unlink()
+    if delete_data:
+        try:
+            if fp.table_rows is not None:
+                con = duckdb.connect(str(cfg.db_path))
+                try:
+                    con.execute(f"DROP TABLE IF EXISTS {schema.ident(name)}")
+                finally:
+                    con.close()
+            for d in (fp.parquet_dir, fp.report_dir):
+                if d:
+                    shutil.rmtree(d)
+        except (duckdb.Error, OSError) as err:
+            raise LakepullError(f"API {name!r}: the settings were removed but its data could not be fully deleted ({err}). Close anything using the database and run `lakepull remove {name}` again.") from err
+    return fp

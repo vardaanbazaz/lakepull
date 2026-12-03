@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from lakepull import config
-from lakepull.sources import breweries
 
 
 @pytest.fixture(autouse=True)
@@ -22,58 +21,6 @@ def isolated_dirs(tmp_path, monkeypatch):
 def cfg_ready(isolated_dirs):
     config.init()
     return config.load_config()
-
-
-class FakeApi:
-    """Loopback HTTP server serving scripted (status, body) responses in order.
-
-    Once the script runs out, the last entry repeats.
-    """
-
-    def __init__(self):
-        self.script: list[tuple[int, object]] = []
-        self.requests: list[dict] = []
-        api = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                api.requests.append({"path": self.path, "ua": self.headers.get("User-Agent")})
-                i = min(len(api.requests), len(api.script)) - 1
-                status, body = api.script[i]
-                payload = json.dumps(body).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *a):
-                pass
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}/v1/breweries"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-
-
-@pytest.fixture
-def api(monkeypatch):
-    fake = FakeApi()
-    monkeypatch.setattr(breweries, "URL", fake.url)
-    yield fake
-    fake.close()
-
-
-def brewery(i, **extra):
-    return {"id": f"b{i}", "name": f" Brew {i} ", "longitude": "1.5", "latitude": None, **extra}
-
-
-@pytest.fixture
-def make_brewery():
-    return brewery
 
 
 def _first_values(pairs):
@@ -147,3 +94,18 @@ def site():
     s = Site()
     yield s
     s.close()
+
+
+def paged(items, per_page=2, wrap="data"):
+    """Route serving `items` as pages: ?page=N, wrapped as {wrap: [...]} (or a bare list)."""
+
+    def route(req):
+        n = int(req.query.get("page", 1))
+        chunk = items[(n - 1) * per_page : n * per_page]
+        return Resp({wrap: chunk} if wrap else chunk)
+
+    return route
+
+
+def item(i, **extra):
+    return {"id": i, "name": f" Item {i} ", "address": {"city": f"c{i}", "geo": {"lat": i}}, "tags": ["a", "b"], **extra}
