@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lakepull"
+version = "0.1.0"
+description = "Pull public API data into a local DuckDB file and Parquet files."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31,<3",
+    "duckdb>=1.1,<3",
+    "platformdirs>=4,<5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+lakepull = "lakepull.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["lakepull"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
