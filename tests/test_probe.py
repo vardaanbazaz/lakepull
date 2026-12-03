@@ -556,3 +556,22 @@ def test_bad_header_message_does_not_echo_a_key(capsys):
     assert cli.main(["probe", "https://x.test/", "--header", "sk_live_abcdef0123456789"]) == 2
     err = capsys.readouterr().err
     assert "sk_live" not in err and "Name: value" in err
+
+
+# ---- Laravel-style body: data + links ----
+
+
+def test_laravel_body_picks_data_not_links_and_still_pages(site):
+    def route(req):
+        page = int(req.query.get("page", 1))
+        links = [{"url": None, "label": "&laquo; Previous", "active": False}] + [
+            {"url": f"http://x/?page={n}", "label": str(n), "active": n == page} for n in range(1, 15)
+        ]
+        return Resp({"current_page": page, "data": rows(page * 10, 3), "last_page": 5, "links": links, "next_page_url": f"http://x/?page={page + 1}"})
+
+    site.route = route
+    r = run(site)
+    assert r.records["path"] == ["data"] and r.records["count"] == 3
+    assert r.pagination["style"] != "none" and r.pagination["confidence"] == "confirmed"
+    assert any("'data' (3)" in n and "'links' (15)" in n and "using 'data'" in n for n in r.notes)
+    assert "label" not in {f["name"] for f in r.fields}

@@ -28,32 +28,50 @@ def _lists(d: dict, path: tuple):
             yield from _lists(value, path + (key,))
 
 
+# Lists under these names, or made of objects with only these fields, are paging links, not records.
+LINK_KEYS = {"links", "_links", "link", "pagination", "meta", "paging"}
+LINK_FIELDS = {"url", "href", "label", "active", "page", "rel", "title"}
+
+
+def _linky(path: tuple, lst: list) -> bool:
+    if any(p.lower() in LINK_KEYS for p in path):
+        return True
+    return all(set(x) <= LINK_FIELDS and ({"url", "href"} & set(x)) for x in lst)
+
+
 def find_records(data):
-    """Return (kind, path, records).
+    """Return (kind, path, records, note).
 
     kind: "list" (objects; may be empty), "values" (plain strings/numbers),
     "object" (one single object) or "value" (one plain value).
+    note: "" or a sentence saying which of several lists was chosen.
     """
     if isinstance(data, list):
         if data and not all(isinstance(x, dict) for x in data):
-            return "values", [], data
-        return "list", [], data
+            return "values", [], data, ""
+        return "list", [], data, ""
     if isinstance(data, dict):
-        best = None
+        cands = []  # (rank, path, list); lower rank wins
         empty_named = None
         for path, lst in _lists(data, ()):
             if lst and all(isinstance(x, dict) for x in lst):
-                rank = (len(lst), -len(path))
-                if best is None or rank > best[0]:
-                    best = (rank, path, lst)
+                named = path[-1].lower() in RECORD_KEYS
+                rank = (_linky(path, lst), not named, -len(lst), len(path))
+                cands.append((rank, path, lst))
             elif not lst and path[-1].lower() in RECORD_KEYS and empty_named is None:
                 empty_named = path
-        if best:
-            return "list", list(best[1]), best[2]
+        if cands:
+            cands.sort(key=lambda c: c[0])
+            _, path, lst = cands[0]
+            note = ""
+            if len(cands) > 1:
+                names = [f"'{'.'.join(c[1])}' ({len(c[2])})" for c in sorted(cands, key=lambda c: c[1])]
+                note = f"Found {len(cands)} lists: {', '.join(names[:-1])} and {names[-1]}; using '{'.'.join(path)}'."
+            return "list", list(path), lst, note
         if empty_named:
-            return "list", list(empty_named), []
-        return "object", [], [data]
-    return "value", [], [data]
+            return "list", list(empty_named), [], ""
+        return "object", [], [data], ""
+    return "value", [], [data], ""
 
 
 def _type(v) -> str:

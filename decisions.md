@@ -2,6 +2,13 @@
 
 Newest first.
 
+### 2026-12-04 — Record list: prefer known names, skip pagination links
+- **Decision:** `analyze.find_records` ranks candidate lists: not link-like first, then known record names (data, results, items...), then largest. Link-like = under `links/pagination/meta/...` or objects with only url/href/label/active/page/rel/title fields. A note names all lists found and the one used.
+- **Why:** catfact.ninja (Laravel) has `links` as long as `data`; "largest list wins" picked the links.
+- **Alternatives considered:** only a name blocklist (misses renamed link arrays); only name preference (fails when records are under an unknown key and links exist).
+- **Tradeoff accepted:** a real record list that only has url+label fields is skipped if another list exists.
+- **Source:** `made-now`
+
 ### 2026-12-04 — Probe fixes: 20 s timeout with one retry, new exit codes, rate limit and "Slow" in the verdict
 - **Decision:** Probe timeout is a fixed 20 s (`probe.TIMEOUT`), no longer the config `timeout`. A timed-out request is sent once more; that one retry is allowed on top of the pages+1 budget and is recorded (`retried`). Responses over 3 s get "Slow: took X s." in place of the "Answered in" sentence. Exit codes: 0 = a report was made (any HTTP status, empty list, non-JSON); 1 = could not probe (DNS, connection refused, SSL, invalid URL, timeout after retry); 2 = wrong usage (`UsageError`, argparse). The verdict names the limit from rate-limit headers; the period is exact only from a `RateLimit-Policy` `w=`, otherwise it is guessed from the reset time and worded "probably per hour".
 - **Why:** Requested. Slow free APIs (a real 10 s timeout happened in testing) should not look dead. Exit 0 for a 401 or 404 means scripts can tell "the API said no" from "nothing could be reached".

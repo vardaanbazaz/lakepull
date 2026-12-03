@@ -589,7 +589,9 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
 
 
 def _analyze(r: ProbeResult, client: _Client, url: str, first: _Page, pages: int) -> None:
-    kind, path, records = analyze.find_records(first.data)
+    kind, path, records, note = analyze.find_records(first.data)
+    if note:
+        r.notes.append(note)
     r.records = {"kind": kind, "path": path, "count": len(records), "sampled": len(records), "pages_sampled": 1}
     if kind == "list" and not records:
         _fail(r, "empty")

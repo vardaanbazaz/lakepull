@@ -59,6 +59,8 @@ Locations come from `platformdirs`.
 | DuckDB file | `~/.local/share/lakepull/lakepull.duckdb` |
 | Parquet | `~/.local/share/lakepull/lake/<source>/year=YYYY/month=MM/day=DD/batch_<timestamp>_<id>.parquet` |
 
+The `year=/month=/day=` folders use UTC dates, not your local date.
+
 On Windows `platformdirs` picks the matching per-user folders (not tested yet).
 
 Each run writes a new Parquet snapshot; the DuckDB table holds the deduplicated data.
