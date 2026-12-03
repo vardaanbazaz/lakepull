@@ -74,3 +74,76 @@ def brewery(i, **extra):
 @pytest.fixture
 def make_brewery():
     return brewery
+
+
+def _first_values(pairs):
+    """Like most servers: when a parameter is repeated, the first value wins."""
+    out = {}
+    for k, v in pairs:
+        out.setdefault(k, v)
+    return out
+
+
+class Resp:
+    """One scripted reply from `Site`. A dict/list body is sent as JSON; bytes/str are sent as is."""
+
+    def __init__(self, body=None, status=200, headers=None, ctype="application/json", delay=0.0):
+        self.body, self.status, self.headers, self.ctype, self.delay = body, status, headers or {}, ctype, delay
+
+
+class Site:
+    """Loopback server whose replies come from `route(request) -> Resp`.
+
+    request has .path, .query (dict of the first value of each param) and .headers.
+    """
+
+    def __init__(self):
+        import time
+        from types import SimpleNamespace
+        from urllib.parse import parse_qsl, urlsplit
+
+        self.requests: list = []
+        self.route = lambda req: Resp([])
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                parts = urlsplit(self.path)
+                req = SimpleNamespace(path=parts.path, query=_first_values(parse_qsl(parts.query)), headers=self.headers, raw=self.path)
+                site.requests.append(req)
+                resp = site.route(req)
+                if resp.delay:
+                    time.sleep(resp.delay)
+                body = resp.body
+                payload = body if isinstance(body, bytes) else body.encode() if isinstance(body, str) else json.dumps(body).encode()
+                self.send_response(resp.status)
+                self.send_header("Content-Type", resp.ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                for k, v in resp.headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except OSError:  # client gave up (timeout test)
+                    pass
+
+            def log_message(self, *a):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def url(self, path="/items"):
+        return self.base + path
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def site():
+    s = Site()
+    yield s
+    s.close()

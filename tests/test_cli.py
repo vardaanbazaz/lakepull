@@ -16,9 +16,23 @@ def test_init(capsys):
     assert "kept existing" in capsys.readouterr().out
 
 
-def test_run_without_init_fails_cleanly(capsys):
-    assert cli.main(["run", "breweries"]) == 1
-    assert "lakepull init" in capsys.readouterr().err
+def test_run_without_init_sets_up_config_and_data_folder(api, make_brewery, capsys):
+    from lakepull import config
+
+    api.script = [(200, [make_brewery(1)]), (200, [])]
+    assert not config.config_file().exists()
+    assert cli.main(["run", "breweries", "--pages", "2"]) == 0
+    assert config.config_file().is_file()
+    assert config.load_config().db_path.is_file()
+    assert "1 new" in capsys.readouterr().out
+
+
+def test_query_without_init_sets_up_then_says_no_database(capsys):
+    from lakepull import config
+
+    assert cli.main(["query", "SELECT 1"]) == 1
+    assert "no database yet" in capsys.readouterr().err
+    assert config.config_file().is_file()
 
 
 def test_run_unknown_source(cfg_ready, capsys):

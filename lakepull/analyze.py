@@ -1,0 +1,130 @@
+"""Look inside a parsed JSON body: where are the records, and what fields do they have."""
+
+import json
+from collections import Counter
+
+from lakepull.redact import MASK, looks_secret_field, mask_url
+
+# Names that usually hold the records, used to recognise an empty list.
+RECORD_KEYS = {"results", "data", "items", "records", "entries", "rows", "list", "hits", "nodes", "objects"}
+MAX_DEPTH = 3
+MAX_FIELDS = 100
+
+
+def dig(data, path):
+    for key in path:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def _lists(d: dict, path: tuple):
+    """Yield (path, list) for lists in d and in dicts directly inside d."""
+    for key, value in d.items():
+        if isinstance(value, list):
+            yield path + (key,), value
+        elif isinstance(value, dict) and not path:
+            yield from _lists(value, path + (key,))
+
+
+def find_records(data):
+    """Return (kind, path, records).
+
+    kind: "list" (objects; may be empty), "values" (plain strings/numbers),
+    "object" (one single object) or "value" (one plain value).
+    """
+    if isinstance(data, list):
+        if data and not all(isinstance(x, dict) for x in data):
+            return "values", [], data
+        return "list", [], data
+    if isinstance(data, dict):
+        best = None
+        empty_named = None
+        for path, lst in _lists(data, ()):
+            if lst and all(isinstance(x, dict) for x in lst):
+                rank = (len(lst), -len(path))
+                if best is None or rank > best[0]:
+                    best = (rank, path, lst)
+            elif not lst and path[-1].lower() in RECORD_KEYS and empty_named is None:
+                empty_named = path
+        if best:
+            return "list", list(best[1]), best[2]
+        if empty_named:
+            return "list", list(empty_named), []
+        return "object", [], [data]
+    return "value", [], [data]
+
+
+def _type(v) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, int):
+        return "integer"
+    if isinstance(v, float):
+        return "number"
+    if isinstance(v, str):
+        return "string"
+    if isinstance(v, dict):
+        return "object"
+    if v and not isinstance(v[0], (list, dict)):
+        return f"list of {_type(v[0])}s"
+    return "list of objects" if v and isinstance(v[0], dict) else "list"
+
+
+def _empty(v) -> bool:
+    return v is None or v == "" or v == [] or v == {}
+
+
+def _sample(name: str, v) -> str:
+    if looks_secret_field(name.rsplit(".", 1)[-1]):
+        return MASK
+    if isinstance(v, str) and v.startswith(("http://", "https://")):
+        v = mask_url(v)
+    if isinstance(v, dict):
+        return "{…}"  # never dump nested content: it could hold a secret under a secret-looking name
+    if isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
+        return "[…]"
+    text = json.dumps(v, ensure_ascii=False)
+    return text if len(text) <= 40 else text[:39] + "…"
+
+
+def analyze_fields(records: list[dict]) -> tuple[list[dict], bool]:
+    """Per field: type, how many records leave it empty/null/missing, one sample. Returns (fields, truncated)."""
+    types: dict[str, Counter] = {}
+    present: Counter = Counter()
+    empty: Counter = Counter()
+    sample: dict[str, str] = {}
+
+    def walk(obj: dict, prefix: str, depth: int):
+        for key, v in obj.items():
+            path = f"{prefix}.{key}" if prefix else key
+            if path not in types and len(types) >= MAX_FIELDS:
+                continue
+            types.setdefault(path, Counter())[_type(v)] += 1
+            present[path] += 1
+            if _empty(v):
+                empty[path] += 1
+            elif path not in sample:
+                sample[path] = _sample(path, v)
+            if isinstance(v, dict) and depth < MAX_DEPTH:
+                walk(v, path, depth + 1)
+
+    for rec in records:
+        walk(rec, "", 1)
+    total = len(records)
+    fields = []
+    for path, counter in types.items():
+        names = [t for t in counter if t != "null"]
+        fields.append(
+            {
+                "name": path,
+                "type": "/".join(sorted(names)) if names else "null",
+                "empty_count": total - present[path] + empty[path],
+                "total": total,
+                "sample": sample.get(path, ""),
+            }
+        )
+    return fields, len(types) >= MAX_FIELDS

@@ -1,0 +1,157 @@
+[
+ {
+  "term": "API",
+  "pattern": "\\bAPI\\b",
+  "meaning": "A web address that gives programs data (instead of a web page for people)."
+ },
+ {
+  "term": "JSON",
+  "pattern": "\\bJSON\\b",
+  "meaning": "A plain-text way to write data: lists, and named fields with values. Most APIs answer in it."
+ },
+ {
+  "term": "endpoint",
+  "pattern": "\\bendpoint\\b",
+  "meaning": "One specific API address, like /v1/breweries. Each endpoint returns one kind of data."
+ },
+ {
+  "term": "HTTP status",
+  "pattern": "\\bHTTP\\b|status code",
+  "meaning": "A number the server sends back to say how it went. 2xx means OK, 4xx means your request had a problem, 5xx means the server had one."
+ },
+ {
+  "term": "200",
+  "pattern": "\\b200 OK\\b",
+  "meaning": "Everything worked."
+ },
+ {
+  "term": "401",
+  "pattern": "\\b401\\b",
+  "meaning": "\"Unauthorized\": the API wants you to prove who you are (usually with an API key) and you did not, or the key was wrong."
+ },
+ {
+  "term": "403",
+  "pattern": "\\b403\\b",
+  "meaning": "\"Forbidden\": the API understood you but refuses to let you in. Often a missing or wrong API key, or you are blocked."
+ },
+ {
+  "term": "404",
+  "pattern": "\\b404\\b",
+  "meaning": "\"Not found\": nothing exists at this address. Usually a typo or a wrong path."
+ },
+ {
+  "term": "429",
+  "pattern": "\\b429\\b",
+  "meaning": "\"Too many requests\": you asked too often and the API told you to stop for a while."
+ },
+ {
+  "term": "5xx",
+  "pattern": "\\b5\\d\\d\\b",
+  "meaning": "A status starting with 5 means the API's own server had a problem. It is not your fault; try again later."
+ },
+ {
+  "term": "HTML",
+  "pattern": "\\bHTML\\b",
+  "meaning": "The language of web pages. If a URL returns HTML you got a page for people, not data for programs."
+ },
+ {
+  "term": "API key",
+  "pattern": "\\bAPI key\\b|\\bkey\\b|\\btoken\\b",
+  "meaning": "A secret password-like text the API gives you (usually free, after signing up). You send it with each request so the API knows it is you."
+ },
+ {
+  "term": "header",
+  "pattern": "\\bheaders?\\b",
+  "meaning": "Extra information sent with a request or an answer, apart from the data itself. An API key often travels in a header."
+ },
+ {
+  "term": "content type",
+  "pattern": "\\bcontent type\\b",
+  "meaning": "A label the server puts on its answer to say what kind of data it is, such as application/json."
+ },
+ {
+  "term": "environment variable",
+  "pattern": "\\benvironment variable",
+  "meaning": "A named secret stored outside your code, so you never paste a key into a file you might share."
+ },
+ {
+  "term": "record",
+  "pattern": "\\brecords?\\b",
+  "meaning": "One item in a list of results, for example one brewery or one post."
+ },
+ {
+  "term": "field",
+  "pattern": "\\bfields?\\b",
+  "meaning": "One named piece of information inside a record, like name or city."
+ },
+ {
+  "term": "null",
+  "pattern": "\\bnull\\b",
+  "meaning": "JSON's way of saying \"no value\"."
+ },
+ {
+  "term": "nested",
+  "pattern": "\\bnested\\b",
+  "meaning": "A field that contains other fields inside it, like an address with a street and a city."
+ },
+ {
+  "term": "object",
+  "pattern": "\\bobject\\b",
+  "meaning": "A group of named fields written together, like one whole record."
+ },
+ {
+  "term": "pagination",
+  "pattern": "\\bpagina",
+  "meaning": "Splitting a long list into pages. The API gives you a few records at a time and you ask again for the next ones."
+ },
+ {
+  "term": "page number",
+  "pattern": "\\bpage numbers?\\b",
+  "meaning": "A kind of pagination: you ask for page 1, then page 2, and so on."
+ },
+ {
+  "term": "offset",
+  "pattern": "\\boffset\\b",
+  "meaning": "A kind of pagination: you say how many records to skip, for example skip 20 to get records 21 and up."
+ },
+ {
+  "term": "cursor",
+  "pattern": "\\bcursor\\b",
+  "meaning": "A kind of pagination: each answer includes a bookmark (a token or a link), and you send it back to get the next page."
+ },
+ {
+  "term": "Link header",
+  "pattern": "\\bLink header\\b",
+  "meaning": "A kind of pagination: the answer's headers include the web address of the next page."
+ },
+ {
+  "term": "rate limit",
+  "pattern": "\\brate[- ]limit",
+  "meaning": "A cap on how many requests you may send in a period of time. Go over it and the API refuses you for a while."
+ },
+ {
+  "term": "Retry-After",
+  "pattern": "\\bRetry-After\\b",
+  "meaning": "A header telling you how long to wait before asking again."
+ },
+ {
+  "term": "CORS",
+  "pattern": "\\bCORS\\b",
+  "meaning": "A browser rule. A web page's JavaScript may only call an API directly if the API allows it. Programs outside the browser (like Python) are not affected."
+ },
+ {
+  "term": "proxy",
+  "pattern": "\\bproxy\\b",
+  "meaning": "A small server of your own in the middle: your web page asks it, and it asks the API."
+ },
+ {
+  "term": "timeout",
+  "pattern": "\\btime(d)? ?out\\b",
+  "meaning": "The server did not answer within the time we were willing to wait."
+ },
+ {
+  "term": "DNS",
+  "pattern": "\\bDNS\\b",
+  "meaning": "The internet's phone book. It turns a name like api.example.com into a machine address. If it fails, the name is wrong or you are offline."
+ }
+]

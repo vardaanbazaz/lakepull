@@ -10,6 +10,23 @@ Python 3.11 or newer.
 pipx install .
 ```
 
+## Check an API first: `probe`
+
+Found a free API and want to know if it works? No setup needed:
+
+```
+lakepull probe https://api.openbrewerydb.org/v1/breweries
+lakepull probe https://example.com/api/items --pages 3
+lakepull probe https://example.com/api/items --header "X-API-Key: your-key"
+lakepull probe https://example.com/api/items --json
+```
+
+It sends at most `--pages` + 1 requests (`--pages` is 1 to 5, default 2), waits at most the config `timeout`, and stops at once on a 429. It handles JSON APIs only; anything else gets a "not supported yet" message.
+
+You get a short verdict (does it work, is a key needed, what comes back), then details: fields and how often they are empty, where the records are, how paging works (each finding marked *confirmed* or *guessed*), rate-limit headers, whether a web page can call it (CORS), an explanation of the technical terms used, and copy-paste curl, Python and JavaScript code. The report is printed, saved as Markdown in `reports/` inside the data folder, and its path is printed. `--json` prints the raw result instead. Exit code is 0 when the API worked, 1 otherwise.
+
+Header values with `key`, `token`, `secret`, `password`, `authorization` or `cookie` in the name (and the same kind of `?api_key=...` address parameters) are never printed or saved. The copy-paste code reads them from environment variables. Names are matched, values are not: a key sent in a header with an innocent name would show.
+
 ## Commands
 
 ```
@@ -19,6 +36,8 @@ lakepull run breweries         # fetch, upsert into DuckDB, write Parquet
 lakepull run breweries --pages 2
 lakepull query "SELECT state, count(*) AS n FROM breweries GROUP BY state ORDER BY n DESC LIMIT 5"
 ```
+
+`run`, `query` and `probe` create the config and the data folder on first use, so `init` is optional.
 
 `run` fetches `default_pages` pages (from the config) when `--pages` is not given. `query` opens the database read-only.
 

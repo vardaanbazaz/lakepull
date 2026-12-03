@@ -97,6 +97,15 @@ def load_config() -> Config:
     )
 
 
+def load_or_init() -> Config:
+    """Load the config, creating it and the data folder first if this is the first use."""
+    if not config_file().is_file():
+        init()
+    cfg = load_config()
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    return cfg
+
+
 def init() -> tuple[Path, Path, bool]:
     """Create config file (never overwrites) and data folder. Returns (config, data, created)."""
     path = config_file()

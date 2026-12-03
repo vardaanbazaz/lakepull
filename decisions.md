@@ -2,6 +2,55 @@
 
 Newest first.
 
+### 2026-12-04 — `probe` reads JSON only, looks at one URL, and uses a plain-data result object
+- **Decision:** `probe.probe()` returns one `ProbeResult` dataclass (plain types, secrets already masked). `report.py` renders it three ways (terminal text, Markdown file, JSON); no renderer touches the network. REST + JSON only; HTML, XML, CSV and the like produce a "not supported yet" style message.
+- **Why:** Phase 4 (a web UI) must reuse the same result. Keeping rendering out of the probe makes that a new renderer, not a rewrite. Beginners mostly pass JSON APIs.
+- **Alternatives considered:** Printing straight from the probe (not reusable); raising exceptions for 401/404/timeouts (the report with its advice is the useful output, so the probe only raises for bad input like a malformed URL or header).
+- **Tradeoff accepted:** Terminal and Markdown share one content builder, so they cannot differ much in structure. Exit code is 1 for anything that is not a working JSON answer, including 401 (the report was still produced).
+- **Source:** `made-now`
+
+### 2026-12-04 — Request budget of pages+1, no retries, manual redirects
+- **Decision:** One `_Client` allows at most `pages + 1` requests in total, redirect hops included. Retries are off (`make_session(0)`). Redirects are followed by hand (max 3) and the user's `--header` values are sent only to the original host. Bodies are read in chunks and cut at 5 MB. 429 ends the probe at once. The lakepull User-Agent cannot be overridden by `--header`.
+- **Why:** "Polite to APIs" is a stated requirement; a hidden retry or redirect is an extra request. `requests` would forward a custom key header like `X-API-Key` to another host on redirect, which leaks it. The 5 MB cap protects the low-RAM laptop and the API.
+- **Alternatives considered:** `requests` automatic redirects (leaks custom headers, uncounted requests); retry on 5xx (breaks the request promise).
+- **Tradeoff accepted:** A flaky API shows an error instead of being retried. The timeout is per read, not for the whole download. A redirect on page 1 uses part of the budget, leaving fewer pagination guesses.
+- **Source:** `made-now`
+
+### 2026-12-04 — Pagination: follow what the API offers, else guess `page` then `offset`; label "confirmed" or "guessed"
+- **Decision:** Hints are tried in this order: Link header, next-link or cursor keys in the body, page/offset parameters already in the address, then plain guesses (`page=2`, then `offset=<records on page 1>`). A style is "confirmed" only when the page it points to was fetched and held a record not seen before. Anything else is "guessed". Single objects get no guessing.
+- **Why:** An honest label matters more than a confident one: many APIs ignore unknown parameters and return the same page, which would look like paging if only the status was checked.
+- **Alternatives considered:** Only reading docs-like hints (misses APIs that page silently); guessing many parameter names such as `_page`, `skip`, `start` (more requests than the budget allows).
+- **Tradeoff accepted:** APIs that use other names (e.g. json-server's `_page`) are reported as "no sign of pagination". A cursor token's parameter name is a guess from the key name.
+- **Source:** `made-now`
+
+### 2026-12-04 — Secrets are masked by name, and code snippets read them from environment variables
+- **Decision:** Header and query-parameter names matching `authorization|cookie|key|token|secret|passw|credential|signature` are masked as `***` in every output. Snippets use `os.environ[...]`, `process.env[...]` or `$NAME`, named after the header or parameter. Sample values in the field table are masked only for narrow secret-looking field names, and nested objects are never dumped.
+- **Why:** Reports get saved and shared; a beginner should not paste a key into a file by accident.
+- **Alternatives considered:** Masking by value shape (false negatives and positives); one fixed variable name (confusing with several secrets).
+- **Tradeoff accepted:** A secret in a harmlessly named header would show. Broad name matching also hides harmless values like `X-Request-Key`.
+- **Source:** `made-now`
+
+### 2026-12-04 — Probe sends an `Origin` header to test CORS
+- **Decision:** Every probe request carries `Origin: https://lakepull.example` and `Accept: application/json`. CORS is "allowed" when `Access-Control-Allow-Origin` is `*` or that origin.
+- **Why:** Many servers only send CORS headers when the request names an origin; without it the answer would be a false "no".
+- **Alternatives considered:** No Origin header (false negatives); a real preflight `OPTIONS` request (an extra request per probe).
+- **Tradeoff accepted:** Only a simple GET is judged. Custom headers such as a key need a preflight that is not checked.
+- **Source:** `made-now`
+
+### 2026-12-04 — Term explanations live in `terms.json`; the report includes the ones it uses by scanning its own text
+- **Decision:** `lakepull/terms.json` holds `{term, pattern, meaning}`. `terms.used_in(text)` returns the terms whose pattern matches the verdict and details text.
+- **Why:** The web UI can load the same file. Scanning the text avoids keeping a separate list of "terms used" in sync with the wording.
+- **Alternatives considered:** Terms tracked by flags set in the probe (drifts when wording changes); Python dict (not reusable from a UI).
+- **Tradeoff accepted:** A pattern can match in a way that is not about the term (e.g. the word "key"); a harmless extra line.
+- **Source:** `made-now`
+
+### 2026-12-04 — `run` and `query` create the config on first use (supersedes the "missing config is an error" part of the strict-config decision)
+- **Decision:** `config.load_or_init()` writes the default config and creates the data folder when the config file does not exist. Bad or unreadable configs are still errors. `probe` uses it too, to find the folder for `reports/`.
+- **Why:** Requested: beginners should not hit "run init first". `init` stays for people who want to see or edit the file first.
+- **Alternatives considered:** Probe with no config and no saved report (loses the saved Markdown); keep failing (the old behaviour).
+- **Tradeoff accepted:** A first `query` now creates files before saying "no database yet". A broken config also stops `probe`.
+- **Source:** `made-now`
+
 ### 2026-12-03 — Read-only connection for `query`
 - **Decision:** `lakepull query` opens DuckDB with `read_only=True`; a missing DB file is a clear error.
 - **Why:** The command is for reading. A typo or a pasted `DROP TABLE` cannot damage the data.
@@ -23,7 +72,7 @@ Newest first.
 - **Tradeoff accepted:** Column and table names limited to `[A-Za-z_][A-Za-z0-9_]*`, max 63 chars.
 - **Source:** `made-now`
 
-### 2026-12-03 — Config is strict: missing, malformed or unknown keys are errors (`~` handling updated)
+### 2026-12-03 — Config is strict: missing, malformed or unknown keys are errors (`~` handling updated; missing-file part superseded by "`run` and `query` create the config on first use")
 - **Decision:** `config.toml` is read with `tomllib`. A missing file says "run `lakepull init`". Bad TOML, wrong types, out-of-range values, unknown keys and a relative `data_dir` raise `LakepullError`. `init` never overwrites an existing file. A leading `~` in `data_dir` is expanded with `Path.expanduser()` before the absolute-path check (changed later the same day; the first version rejected `~`).
 - **Why:** The audit found config errors silently replaced by defaults, which put data in the wrong place. No relative paths was a stated requirement.
 - **Alternatives considered:** Defaults when the file is missing (what the old code did).
