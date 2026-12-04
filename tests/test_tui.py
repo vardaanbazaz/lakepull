@@ -39,13 +39,23 @@ async def settle(app, pilot):
         await pilot.pause()
 
 
+def _state(app):
+    """What the app was doing when a wait timed out: screen, Save dialog error, workers, whether the DB lock is held."""
+    try:
+        err = text(app.screen, "#save_err")
+    except Exception:  # noqa: BLE001 - no Save dialog on this screen
+        err = "(no #save_err on this screen)"
+    workers = [f"{w.group}/{w.name}: {w.state.name}" for w in app.workers]
+    return f"  screen: {type(app.screen).__name__}\n  #save_err: {err!r}\n  workers: {workers}\n  db lock held: {app._lock.locked()}  current: {app.current!r}"
+
+
 async def until(pilot, condition, timeout=10, what=""):
     """Pause in short steps until condition() is true; fail with a clear message on timeout. Never rely on one pilot.pause() for timing."""
     loop = asyncio.get_running_loop()
     end = loop.time() + timeout
     while not condition():
         if loop.time() > end:
-            pytest.fail(f"timed out after {timeout}s waiting for: {what or getattr(condition, '__name__', 'condition')}")
+            pytest.fail(f"timed out after {timeout}s waiting for: {what or getattr(condition, '__name__', 'condition')}\n{_state(pilot.app)}")
         await pilot.pause(0.05)
     await settle(pilot.app, pilot)
 
