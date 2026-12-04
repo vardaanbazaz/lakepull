@@ -10,12 +10,12 @@ from lakepull.transform import transform
 from conftest import paged
 
 
-@pytest.mark.parametrize("name", ["id", "ID", "Id", "user_id", "station_id", "stationId", "stationID", "station-id", "station id", "pollutant_id", "uid", "Pincode", "pin_code", "pinCode", "pin", "zip_code", "phone", "Mobile_no", "mobile", "contact", "account_no", "aadhaar", "ifsc", "state_code", "id2"])
+@pytest.mark.parametrize("name", ["id", "ID", "Id", "user_id", "station_id", "stationId", "stationID", "station-id", "station id", "pollutant_id", "uid", "Pincode", "pin_code", "pinCode", "pin", "zip_code", "phone", "Mobile_no", "mobile", "contact", "account_no", "aadhaar", "ifsc", "state_code", "id2", "userid", "mobileno", "phoneno", "contactno", "accountno", "regno", "rollno", "pinno", "aadhaarno", "empid", "custid", "UserID"])
 def test_identifier_names(name):
     assert looks_like_id(name) and infer_type(["560001", "560002"], name=name) == "VARCHAR"
 
 
-@pytest.mark.parametrize("name", ["avg_value", "latitude", "count", "price", "", "paid", "valid", "shipping", "mapping", "barcode_scan", "barcode", "userid", "decoder", "Pinterest"])
+@pytest.mark.parametrize("name", ["avg_value", "latitude", "count", "price", "", "paid", "valid", "shipping", "mapping", "barcode_scan", "barcode", "decoder", "Pinterest"])
 def test_other_names_still_become_numbers(name):
     assert not looks_like_id(name) and infer_type(["560001", "560002"], name=name) == "BIGINT"
 
@@ -129,3 +129,98 @@ def test_no_note_when_dates_did_not_change_or_there_is_no_table(cfg_ready, site,
 def test_rebuild_command_keeps_key_in_headers_and_quotes():
     api = apis.SavedApi("a", "https://x.test/r?format=json&limit=10", "", headers={"X-Team": "red blue"}, auth={"key_in": "query:api-key"}, match=["s", "p"], dates="day-first")
     assert engine._rebuild_command(api) == "lakepull save a 'https://x.test/r?format=json&limit=10' --header 'X-Team: red blue' --key-in query:api-key --match s,p --dates day-first"
+
+
+def test_run_together_names_are_listed_in_the_same_module():
+    assert {"userid", "mobileno", "phoneno", "contactno", "accountno", "regno", "rollno", "pinno", "aadhaarno", "empid", "custid"} <= ID_WORDS
+    assert not looks_like_id("userids") and not looks_like_id("mobilenos")  # exact names only
+
+
+# ---------- widening: decimals make DOUBLE, only non-numbers make text ----------
+
+
+def _table_cols(cfg, name="w"):
+    return load.inspect(cfg.db_path, name).columns
+
+
+def _types_and_values(cfg, sql):
+    import duckdb
+
+    con = duckdb.connect(str(cfg.db_path), read_only=True)
+    try:
+        return con.execute(sql).fetchall()
+    finally:
+        con.close()
+
+
+def test_decimal_in_a_whole_number_column_of_an_existing_table_makes_double(cfg_ready, site, capsys):
+    site.route = paged([{"id": "a", "n": 1}, {"id": "b", "n": 2}], per_page=5)
+    cli.main(["save", "w", site.url()])
+    cli.main(["run", "w"])
+    assert _table_cols(cfg_ready)["n"] == "BIGINT"
+    site.route = paged([{"id": "c", "n": 2.5}, {"id": "d", "n": "3.25"}, {"id": "e", "n": 4}], per_page=5)
+    capsys.readouterr()
+    assert cli.main(["run", "w"]) == 0
+    out = capsys.readouterr().out
+    assert "column n changed from whole numbers to decimal numbers (DOUBLE) because of value 2.5; existing values kept" in out and "to text" not in out
+    assert _table_cols(cfg_ready)["n"] == "DOUBLE"
+    assert _types_and_values(cfg_ready, "SELECT n FROM w ORDER BY id") == [(1.0,), (2.0,), (2.5,), (3.25,), (4.0,)]
+    assert {f["name"]: f["type"] for f in apis.load("w").fields}["n"] == "DOUBLE"
+
+
+def test_a_non_number_in_a_whole_number_column_still_makes_text(cfg_ready, site, capsys):
+    site.route = paged([{"id": "a", "n": 1}], per_page=5)
+    cli.main(["save", "w", site.url()])
+    cli.main(["run", "w"])
+    site.route = paged([{"id": "b", "n": 2.5}, {"id": "c", "n": "many"}], per_page=5)
+    capsys.readouterr()
+    cli.main(["run", "w"])
+    out = capsys.readouterr().out
+    assert "changed to text because of value 'many'" in out and "DOUBLE" not in out
+    assert _table_cols(cfg_ready)["n"] == "VARCHAR"
+    assert _types_and_values(cfg_ready, "SELECT n FROM w ORDER BY id") == [("1",), ("2.5",), ("many",)]
+
+
+def test_a_decimal_in_a_key_column_is_still_refused():
+    from lakepull.errors import LakepullError
+
+    with pytest.raises(LakepullError, match="key column"):
+        transform([{"id": 1.5}], "id", {"id": "BIGINT"})
+
+
+# ---------- offset paging overlap note ----------
+
+
+def overlapping(items, per_page, shift):
+    """Offset paging whose window slides back by `shift` records on every later page: the data 'changed while paging'."""
+    from conftest import Resp
+
+    def route(req):
+        off = int(req.query.get("offset", 0))
+        start = max(0, off - shift * (off // per_page))
+        return Resp({"data": items[start : start + per_page]})
+
+    return route
+
+
+def test_overlap_over_ten_percent_gets_a_note(cfg_ready, site):
+    items = [{"id": f"r{i}", "v": i} for i in range(40)]
+    site.route = overlapping(items, 10, 0)
+    engine.save_api(cfg_ready, "o", site.url("/items?limit=10"))
+    assert apis.load("o").pagination["style"] == "offset"
+    site.route = overlapping(items, 10, 3)  # every later page repeats 3 records
+    r = engine.run_api(cfg_ready, "o", pages=4)
+    assert r.duplicates == 9 and r.fetched == 40
+    note = next(n for n in r.notes if "repeated one from an earlier page" in n)
+    assert "9 records of 40 fetched (22%)" in note and "may also have been missed" in note and "limit=500" in note
+
+
+def test_small_overlap_or_other_paging_gets_no_note(cfg_ready, site):
+    items = [{"id": f"r{i}", "v": i} for i in range(40)]
+    site.route = overlapping(items, 10, 0)
+    engine.save_api(cfg_ready, "o", site.url("/items?limit=10"))
+    site.route = overlapping(items, 10, 1)  # 3 repeats of 40: 7.5%
+    assert not any("earlier page" in n for n in engine.run_api(cfg_ready, "o", pages=4).notes)
+    site.route = paged([{"id": 1}, {"id": 1}, {"id": 1}, {"id": 2}], per_page=2)
+    engine.save_api(cfg_ready, "p", site.url())
+    assert not any("earlier page" in n for n in engine.run_api(cfg_ready, "p", pages=2).notes)  # page-number paging

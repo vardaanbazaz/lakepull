@@ -49,13 +49,26 @@ _DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)\.[0-9]+")
 _DATE = re.compile(r"(\d{1,2})([-/])(\d{1,2})\2(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?")
 TIME_TYPE = "TIMESTAMP"
 # A column with one of these as a whole part of its name (split on _ - space and camelCase) holds codes: digit-only text stays text.
-ID_WORDS = frozenset({"id", "code", "pin", "pincode", "zip", "phone", "mobile", "contact", "account", "aadhaar", "ifsc", "uid"})
+ID_WORDS = frozenset({"id", "code", "pin", "pincode", "zip", "phone", "mobile", "contact", "account", "aadhaar", "ifsc", "uid",
+                      # run-together names that cannot be split into parts
+                      "userid", "mobileno", "phoneno", "contactno", "accountno", "regno", "rollno", "pinno", "aadhaarno", "empid", "custid"})
 _NAME_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 DATE_ORDERS = ("day-first", "month-first")
 
 
 def looks_like_id(name: str) -> bool:
     return any(p.lower() in ID_WORDS for p in _NAME_PART.findall(name))  # stationId, station_id, pin_code; not paid, valid, shipping
+
+
+def is_number(value: Any) -> bool:
+    """True for a number, or text that is one ("4.5"); not for a boolean, a missing-value word or anything else."""
+    if isinstance(value, bool) or is_missing(value) or isinstance(value, (dict, list)):
+        return False
+    try:
+        float(str(value).strip())
+    except ValueError:
+        return False
+    return True
 
 
 def is_missing(value: Any) -> bool:

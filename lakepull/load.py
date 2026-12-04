@@ -89,6 +89,8 @@ def upsert(
             elif schema.kind(have[c.name]) != "text" and schema.kind(c.sql_type) == "text":
                 # existing values become their text form
                 con.execute(f"ALTER TABLE {tbl} ALTER COLUMN {schema.ident(c.name)} SET DATA TYPE VARCHAR")
+            elif schema.kind(have[c.name]) == "int" and schema.kind(c.sql_type) == "float":
+                con.execute(f"ALTER TABLE {tbl} ALTER COLUMN {schema.ident(c.name)} SET DATA TYPE DOUBLE")
         con.execute(f"CREATE OR REPLACE TEMP TABLE _stage AS SELECT * FROM {tbl} LIMIT 0")
         # shortcut: row-by-row insert into staging; switch to Arrow/DataFrame past ~1e5 rows.
         con.executemany(

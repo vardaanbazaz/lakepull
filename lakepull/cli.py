@@ -241,6 +241,8 @@ def cmd_run(args) -> None:
         _warn(f"{res.name}: {plural(res.not_objects, 'item')} {'was' if res.not_objects == 1 else 'were'} not objects and were skipped.")
     if res.duplicates:
         _warn(f"{res.name}: {plural(res.duplicates, 'record')} repeated {'a match (' + res.key + ')' if many else 'a ' + repr(res.key)} already in this batch; the last one was kept.")
+    for col, value in res.made_double.items():
+        print(f"column {col} changed from whole numbers to decimal numbers (DOUBLE) because of value {value}; existing values kept")
     for col, (old, value) in res.widened.items():
         print(f"column {col} changed to text because of value {value} (it was {old}; existing values kept as text)")
     if res.new_fields:

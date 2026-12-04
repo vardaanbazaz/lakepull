@@ -5,7 +5,7 @@ import json
 from typing import Any, NamedTuple
 
 from lakepull.errors import LakepullError
-from lakepull.schema import HASH_COLUMN, RESERVED, Column, coerce, date_note, date_order, infer_type, kind, sanitize_name
+from lakepull.schema import HASH_COLUMN, RESERVED, Column, coerce, date_note, date_order, infer_type, is_number, kind, sanitize_name
 
 
 class Transformed(NamedTuple):
@@ -16,6 +16,7 @@ class Transformed(NamedTuple):
     duplicates: int
     widened: dict[str, tuple[str, str]]  # column -> (old type, the value that did not fit): now VARCHAR
     notes: list[str]  # plain sentences for the user (a date column kept as text, and why)
+    made_double: dict[str, str] = {}  # column -> the decimal value that did not fit: whole-number column now DOUBLE
 
 
 def unique_name(key: str, taken) -> str:
@@ -87,18 +88,30 @@ def transform(raw: list, keys: list[str] | str | None, existing: dict[str, str],
     columns = [Column(n, types[n], primary_key=(n in key_names)) for n in names]
 
     widened: dict[str, tuple[str, str]] = {}
+    made_double: dict[str, str] = {}
     for i, c in enumerate(columns):
+        orig = c.sql_type
         for flat in flats:
-            try:
-                coerce(flat.get(c.name), c.sql_type, dates)
-            except ValueError:
-                if c.primary_key:
-                    raise LakepullError(
-                        f"the key column {c.name!r} is {c.sql_type} but a record has the value {flat.get(c.name)!r}, "
-                        "and a key column's type cannot be changed"
-                    ) from None
-                widened[c.name] = (c.sql_type, repr(flat.get(c.name)))
-                columns[i] = c = Column(c.name, "VARCHAR")
+            while True:
+                try:
+                    coerce(flat.get(c.name), c.sql_type, dates)
+                    break
+                except ValueError:
+                    value = flat.get(c.name)
+                    if c.primary_key:
+                        raise LakepullError(
+                            f"the key column {c.name!r} is {c.sql_type} but a record has the value {value!r}, "
+                            "and a key column's type cannot be changed"
+                        ) from None
+                    if kind(c.sql_type) == "int" and is_number(value):  # a decimal in a whole-number column: DOUBLE, not text
+                        made_double[c.name] = repr(value)
+                        columns[i] = c = Column(c.name, "DOUBLE")
+                        continue
+                    widened[c.name] = (orig, repr(value))
+                    made_double.pop(c.name, None)
+                    columns[i] = c = Column(c.name, "VARCHAR")
+                    break
+            if c.sql_type == "VARCHAR":
                 break
 
     by_key: dict[Any, tuple] = {}
@@ -113,4 +126,4 @@ def transform(raw: list, keys: list[str] | str | None, existing: dict[str, str],
         if k in by_key:
             duplicates += 1
         by_key[k] = row
-    return Transformed(columns, list(by_key.values()), dropped, not_objects, duplicates, widened, notes)
+    return Transformed(columns, list(by_key.values()), dropped, not_objects, duplicates, widened, notes, made_double)

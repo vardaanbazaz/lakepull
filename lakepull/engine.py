@@ -31,6 +31,7 @@ from lakepull.text import plural
 BUILTIN = {"breweries": "https://api.openbrewerydb.org/v1/breweries"}
 KEY_NAMES = ("id", "_id", "uuid", "guid")
 MAX_QUERY_ROWS = 1000
+OVERLAP_SHARE = 0.10  # repeats above this share of the fetched records get a note
 MAX_ALL_PAGES = 10_000  # safety stop for --all
 EXPORT_FORMATS = {"csv": "(FORMAT CSV, HEADER)", "json": "(FORMAT JSON, ARRAY true)", "parquet": "(FORMAT PARQUET)"}
 
@@ -228,6 +229,7 @@ class RunResult:
     not_objects: int = 0
     duplicates: int = 0
     widened: dict = field(default_factory=dict)  # column -> (old type, value): changed to text
+    made_double: dict = field(default_factory=dict)  # column -> decimal value: a whole-number column changed to DOUBLE
     new_fields: list[str] = field(default_factory=list)  # added to the saved field list
     notes: list[str] = field(default_factory=list)
 
@@ -417,9 +419,15 @@ def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.pro
         result.keys = [c.name for c in t.columns if c.primary_key]
         result.key, result.key_is_hash = ", ".join(result.keys), not key
         result.notes.extend(t.notes)
+        if api.pagination.get("style") == "offset" and n_pages > 1 and t.duplicates > OVERLAP_SHARE * len(records):
+            result.notes.append(
+                f"{plural(t.duplicates, 'record')} of {len(records)} fetched ({t.duplicates / len(records):.0%}) repeated one from an earlier page. "
+                "The data probably changed while lakepull was paging, so some records may also have been missed. "
+                "Use a bigger page size in the URL (for example limit=500) if the API allows it, so fewer pages are needed."
+            )
         result.added_columns = [c.name for c in t.columns if info and c.name not in info.columns]
         result.dropped_no_key, result.not_objects = t.dropped_no_key, t.not_objects
-        result.duplicates, result.widened = t.duplicates, t.widened
+        result.duplicates, result.widened, result.made_double = t.duplicates, t.widened, t.made_double
         if not t.rows:
             raise _fail(api, f"none of the {plural(len(records), "fetched record")} had a usable {result.key!r} value, so nothing was written.", f"The API may have changed. Run `lakepull probe {api.url}` and save it again.")
         loaded = load.upsert(cfg.db_path, cfg.lake_dir, name, name, t.columns, t.rows)
