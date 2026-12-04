@@ -10,7 +10,7 @@ from lakepull.tui import app as tui_app
 from lakepull.tui import simple
 from lakepull.tui.app import HelpScreen, SaveDialog, SettingsScreen, WelcomeScreen
 from conftest import Resp, item, paged
-from test_tui import SIZES, drive, need_key, saved, settle, text, type_in_box, until
+from test_tui import SIZES, click_stable, drive, need_key, saved, settle, text, type_in_box, until
 
 JARGON = re.compile(r"\b(HTTP|JSON|CORS|null|string|[Cc]ontent[- ][Tt]ype|ISO|timestamp|404|401|429)\b")
 
@@ -333,7 +333,7 @@ def test_full_report_for_one_api_and_back(cfg_ready, site):
         assert app.query_one("#full").display and not app.query_one("#overview").display
         assert "## Verdict" in app.query_one("#report_text", Markdown).source
         assert text(app, "#next").startswith("Next: press Back to the simple view")
-        await pilot.click("#b_back")
+        await click_stable(pilot, "#b_back")
         assert app.query_one("#overview").display and not app.query_one("#full").display
         assert app.settings.mode == "simple"  # only this one view changed
 
@@ -354,11 +354,13 @@ def test_save_dialog_saves_and_the_screen_switches_to_a_saved_api(cfg_ready, sit
         box = app.screen.query_one("#save_name")
         assert box.value == "myapi" and inside(app, app.screen.query_one("#save_ok"))
         box.value = "Bad Name!"
-        await pilot.click("#save_ok")
+        await click_stable(pilot, "#save_ok")
         await until(pilot, lambda: "not a valid API name" in text(app.screen, "#save_err"), what="bad-name error")
         assert isinstance(app.screen, SaveDialog)
         box.value = "places"
-        await pilot.click("#save_ok")
+        await until(pilot, lambda: box.value == "places", what="name typed")
+        box.focus()
+        await pilot.press("enter")  # Enter in the name box saves, like the button
         await until(pilot, lambda: not isinstance(app.screen, SaveDialog) and app.current == "places", what="Save dialog closed, places open")
         assert apis.exists("places") and app.current == "places"
         assert text(app, "#ov_note") == "Saved as places." and "This API works" in text(app, "#verdict")
@@ -381,7 +383,7 @@ def test_save_dialog_refuses_a_name_in_use_and_cancel_saves_nothing(cfg_ready, s
         await pilot.click("#save_ok")
         await settle(app, pilot)
         assert "already have an API with that name" in text(app.screen, "#save_err")
-        await pilot.click("#save_cancel")
+        await click_stable(pilot, "#save_cancel")
         await settle(app, pilot)
         assert apis.names() == ["cats"] and app.current is None
 
@@ -400,7 +402,7 @@ def test_load_data_now_then_see_the_data(cfg_ready, site, capsys):
         assert text(app, "#ov_note") == "Loaded 5 rows."
         assert app.query_one("#b_see").display and text(app, "#next") == "Next: press See the data to look at the rows."
         assert app.query_one("#table", DataTable).row_count == 5
-        await pilot.click("#b_see")
+        await click_stable(pilot, "#b_see")
         assert app.query_one("#tabs").active == "data"
         assert text(app, "#rowcount").startswith("Showing 5 of 5 rows")
 

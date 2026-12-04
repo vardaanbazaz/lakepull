@@ -60,6 +60,22 @@ async def until(pilot, condition, timeout=10, what=""):
     await settle(pilot.app, pilot)
 
 
+async def click_stable(pilot, selector, timeout=10):
+    """Click a widget only once its screen region stopped moving (text above it may still be re-wrapping), so the click can't land on the old position."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    last = None
+    while True:
+        await pilot.pause(0.05)
+        region = pilot.app.screen.query_one(selector).region
+        if region == last:
+            break
+        last = region
+        if loop.time() > end:
+            pytest.fail(f"timed out after {timeout}s waiting for {selector} to stop moving\n{_state(pilot.app)}")
+    await pilot.click(selector)
+
+
 def text(app, query):
     return str(app.query_one(query, Static).render())
 
@@ -470,7 +486,7 @@ def test_column_chooser_hides_and_shows_columns(cfg_ready, site, capsys):
         await pilot.press("escape")  # nothing picked: the dialog stays and says so
         assert isinstance(app.screen, ColumnsDialog) and "at least one" in text(app.screen, "#col_err")
         app.screen.query_one(SelectionList).select_all()
-        await pilot.click("#col_done")
+        await click_stable(pilot, "#col_done")
         assert shown_columns(app)[:2] == ["id", "field1"] and "more columns" in text(app, "#rowcount")
 
     drive(cfg_ready, script, (120, 35))
