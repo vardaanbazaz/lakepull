@@ -14,3 +14,4 @@ data/
 *.duckdb
 *.duckdb.wal
 *.parquet
+uv.lock
