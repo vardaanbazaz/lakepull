@@ -4,10 +4,14 @@ Every error is a `LakepullError` that names the API and says what to do next.
 """
 
 import json
+import math
 import re
 import shutil
+import sys
+import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -175,9 +179,57 @@ def _fail(api: SavedApi, what: str, nxt: str) -> LakepullError:
 
 
 MAX_REDIRECTS = 3
+MAX_WAIT = 30  # seconds of Retry-After lakepull will sit through; longer than this it stops
 
 
-def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None = None):
+def _retry_seconds(value: str | None) -> int | None:
+    """Retry-After as whole seconds (a number, or a date). None when missing or unreadable."""
+    value = (value or "").strip()
+    if value.isdigit():
+        return int(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0, math.ceil((when - datetime.now(timezone.utc)).total_seconds()))
+
+
+def _duration(secs: int) -> str:
+    if secs < 60:
+        return f"{secs} second{'s' * (secs != 1)}"
+    mins = round(secs / 60)
+    if mins < 60:
+        return f"{mins} minute{'s' * (mins != 1)}"
+    hours, mins = divmod(mins, 60)
+    if hours >= 10:  # minutes no longer matter
+        hours += mins >= 30
+        mins = 0
+    return f"{hours} hour{'s' * (hours != 1)}" + (f" {mins} minute{'s' * (mins != 1)}" if mins else "")
+
+
+def limit_message(name: str, secs: int | None) -> str:
+    if secs is None:
+        return f"{name} says you have hit its limit. It did not say when to try again; wait a few minutes."
+    at = datetime.now().astimezone() + timedelta(seconds=secs)
+    shown = at.strftime("%H:%M") if at.date() == datetime.now().astimezone().date() else at.strftime("%a %d %b %H:%M")
+    return f"{name} says you have hit its limit. Try again after {shown} (in about {_duration(secs)})."
+
+
+def wait_with_countdown(secs: int, name: str) -> None:
+    """Sit out a short Retry-After, with one line on stderr counting down."""
+    try:
+        for left in range(secs, 0, -1):
+            sys.stderr.write(f"\r{name}: hit the API's limit, trying again in {left}s ")
+            sys.stderr.flush()
+            time.sleep(1)
+    finally:
+        sys.stderr.write("\r" + " " * (len(name) + 50) + "\r")
+        sys.stderr.flush()
+
+
+def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None = None, retried: bool = False):
     base = {"Accept": "application/json", **{k: v for k, v in api.headers.items() if k.lower() != "user-agent"}}
     secret = key.value if key else None
     shown = lambda u: scrub(mask_url(u), secret)  # noqa: E731 - never put a key in a message
@@ -204,7 +256,11 @@ def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None 
     if s == 404:
         raise _fail(api, f"nothing found (404) at {url}.", f"The API may have moved. Check its documentation, then save it again with `lakepull save {api.name} <new url> --replace`.")
     if s == 429:
-        raise _fail(api, "the API says too many requests (429).", f"Wait {retry_after + ' seconds' if retry_after and retry_after.isdigit() else 'a few minutes'}, then run again, maybe with fewer --pages.")
+        secs = _retry_seconds(retry_after)
+        if retried or secs is None or secs > MAX_WAIT:  # a 429 is retried once, and only after a short wait
+            raise LakepullError(limit_message(api.name, secs))
+        wait_with_countdown(secs, api.name)
+        return _get(session, api, url, timeout, key, retried=True)
     if not 200 <= s < 300:
         raise _fail(api, f"the server answered HTTP {s} for {url} (after retries).", "Wait a few minutes and run again. If it keeps failing, check the API's status page.")
     if cut:

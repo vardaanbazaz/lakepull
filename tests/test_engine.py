@@ -363,3 +363,97 @@ def test_replace_with_a_failing_probe_keeps_the_old_settings(cfg_ready, site):
     with pytest.raises(engine.NotSaved):
         engine.save_api(cfg_ready, "things", site.url("/gone"), replace=True)
     assert apis.load("things").url.endswith("/items")
+
+
+# ---------- 429 ----------
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    seen = []
+    monkeypatch.setattr(engine, "wait_with_countdown", lambda secs, name: seen.append(secs))
+    return seen
+
+
+def limited(site, retry_after, then_ok_after=1):
+    """Answer 429 (with Retry-After) the first `then_ok_after` times, then one page of data."""
+    def route(req):
+        if len(site.requests) <= then_ok_after:
+            return Resp({}, status=429, headers={"Retry-After": retry_after} if retry_after is not None else {})
+        return Resp({"data": [item(1)]})
+    site.route = route
+
+
+def api_saved(cfg, site):
+    site.route = paged([item(1), item(2)], 5)
+    engine.save_api(cfg, "things", site.url("/items"))
+    site.requests.clear()
+
+
+def test_429_short_wait_retries_once_and_works(cfg_ready, site, waits):
+    api_saved(cfg_ready, site)
+    limited(site, "7")
+    assert engine.run_api(cfg_ready, "things", pages=1).fetched == 1
+    assert waits == [7] and len(site.requests) == 2
+
+
+def test_429_twice_stops_after_one_retry(cfg_ready, site, waits):
+    api_saved(cfg_ready, site)
+    limited(site, "5", then_ok_after=99)
+    with pytest.raises(LakepullError, match="things says you have hit its limit"):
+        engine.run_api(cfg_ready, "things", pages=1)
+    assert waits == [5] and len(site.requests) == 2
+
+
+def test_429_long_wait_stops_at_once_with_time_and_duration(cfg_ready, site, waits):
+    api_saved(cfg_ready, site)
+    limited(site, "64399", then_ok_after=99)
+    with pytest.raises(LakepullError) as e:
+        engine.run_api(cfg_ready, "things", pages=1)
+    msg = str(e.value)
+    assert msg.startswith("things says you have hit its limit. Try again after ") and msg.endswith("(in about 18 hours).")
+    assert waits == [] and len(site.requests) == 1
+
+
+def test_429_limit_of_30_seconds_is_waited_31_is_not(cfg_ready, site, waits):
+    api_saved(cfg_ready, site)
+    limited(site, "30")
+    engine.run_api(cfg_ready, "things", pages=1)
+    assert waits == [30]
+    site.requests.clear()
+    limited(site, "31", then_ok_after=99)
+    with pytest.raises(LakepullError, match="in about 31 seconds"):
+        engine.run_api(cfg_ready, "things", pages=1)
+    assert len(site.requests) == 1
+
+
+def test_429_without_retry_after_stops_at_once(cfg_ready, site, waits):
+    api_saved(cfg_ready, site)
+    limited(site, None, then_ok_after=99)
+    with pytest.raises(LakepullError, match="hit its limit"):
+        engine.run_api(cfg_ready, "things", pages=1)
+    assert waits == [] and len(site.requests) == 1
+
+
+def test_429_http_date_retry_after(cfg_ready, site, waits):
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    api_saved(cfg_ready, site)
+    limited(site, format_datetime(datetime.now(timezone.utc) + timedelta(hours=2, minutes=1), usegmt=True), then_ok_after=99)
+    with pytest.raises(LakepullError, match=r"in about 2 hours( 1 minute)?\)\.$"):
+        engine.run_api(cfg_ready, "things", pages=1)
+
+
+def test_session_does_not_retry_429_itself():
+    from lakepull import http
+
+    r = http.make_session(3).get_adapter("http://x").max_retries
+    assert 429 not in r.status_forcelist and not r.is_retry("GET", 429, has_retry_after=True)
+
+
+def test_countdown_writes_one_line_and_sleeps(monkeypatch, capsys):
+    slept = []
+    monkeypatch.setattr(engine.time, "sleep", slept.append)
+    engine.wait_with_countdown(3, "things")
+    assert slept == [1, 1, 1] and "trying again in 1s" in capsys.readouterr().err
