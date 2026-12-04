@@ -41,12 +41,16 @@ def _py_get(path):  # value that may be missing
     return "data" + "".join(f".get({json.dumps(k)}, {{}})" for k in path[:-1]) + f".get({json.dumps(path[-1])})"
 
 
+def _step(k: str) -> str:
+    return k if k.isdigit() else json.dumps(k)  # a digit is a list index (see analyze.dig)
+
+
 def _py_idx(path):
-    return "data" + "".join(f"[{json.dumps(k)}]" for k in path)
+    return "data" + "".join(f"[{_step(k)}]" for k in path)
 
 
 def _js_idx(path):
-    return "data" + "".join(f"[{json.dumps(k)}]" for k in path)
+    return "data" + "".join(f"[{_step(k)}]" for k in path)
 
 
 def _js_get(path):

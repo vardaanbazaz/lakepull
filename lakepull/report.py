@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from lakepull import terms
 from lakepull.probe import ProbeResult
+from lakepull.text import plural
 
 SNIPPET_TITLES = [("curl", "curl", "bash"), ("python", "Python (requests)", "python"), ("javascript", "JavaScript (fetch)", "javascript")]
 
@@ -18,8 +19,7 @@ def _size(n: int, cut: bool) -> str:
 
 
 def _records(r: ProbeResult) -> str:
-    n = r.records["sampled"]
-    return f"{n} record{'' if n == 1 else 's'}"
+    return plural(r.records["sampled"], "record")
 
 
 def _details(r: ProbeResult) -> list[tuple[str, str]]:
@@ -38,7 +38,7 @@ def _details(r: ProbeResult) -> list[tuple[str, str]]:
     if rec:
         where = f"inside the answer, at '{'.'.join(rec['path'])}'" if rec["path"] else "at the top level of the answer"
         if rec["kind"] == "list":
-            text = f"A list {where}: {rec['count']} records on the first page."
+            text = f"A list {where}: {plural(rec['count'], 'record')} on the first page."
         elif rec["kind"] == "values":
             text = f"A list {where} of plain values: {rec['count']}."
         elif rec["kind"] == "object":

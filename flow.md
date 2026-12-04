@@ -21,10 +21,10 @@
 | `data <name> [--limit N]` | `cli.py:cmd_data` | `engine.py:get_rows` |
 | `query "<SQL>"` | `cli.py:cmd_query` | `engine.py:run_query` |
 | `export <name> --csv\|--json\|--parquet [path]` | `cli.py:cmd_export` | `engine.py:export_api` |
-| `remove <name>` | `cli.py:cmd_remove` | `engine.py:footprint`, ask, `engine.py:remove_api`, `keys.py:remove` |
-| `key set <name> [--key-env VAR] [--key-in P]` | `cli.py:cmd_key_set` | `engine.py:set_key` -> (`keys.py:locate`) -> `keys.py:store` |
-| `key test <name>` | `cli.py:cmd_key_test` | `engine.py:check_key` -> `keys.py:request_status` |
-| `key remove <name>` | `cli.py:cmd_key_remove` | `keys.py:remove` |
+| `remove <name>` | `cli.py:cmd_remove` | `engine.py:footprint`, ask, `engine.py:api_host`, `engine.py:remove_api`, `engine.py:release_key` (host key kept while another saved API uses the host) |
+| `key set <api or host> [--key-env VAR] [--key-in P]` | `cli.py:cmd_key_set` | `engine.py:key_target`, `engine.py:set_key` -> (`keys.py:locate`) -> `keys.py:store` (user = host) |
+| `key test <api or host>` | `cli.py:cmd_key_test` | `engine.py:key_target`, `engine.py:check_key` -> `keys.py:request_status` |
+| `key remove <api or host>` | `cli.py:cmd_key_remove` | `engine.py:key_target`, `keys.py:remove` (host entry, and an old per-API entry) |
 
 Every handler except `init` starts with `config.py:load_or_init`, which writes the default config (via `config.py:init`) when none exists, then loads it and creates the data folder. `main` returns the handler's return value as the exit code (`cmd_probe` returns 1 when the API did not work). Everything the commands print is built in `cli.py`; `engine.py` only returns data (the TUI in Phase 4 calls the same functions).
 
@@ -60,7 +60,7 @@ flowchart TD
     upsert --> build_ddl[schema.py:build_ddl]
 ```
 
-`engine.py:run_api` order: `get_api` (a built-in API with no settings file is saved first by `save_api`) -> `engine.py:_stored_key` (an API with a `key_in` or secret names needs `keys.py:get`: environment variable first, then keychain; none found = error naming `lakepull key set`) -> `fetch_records` (the key is added to each request by `keys.py:apply`, same host only; follow the saved paging for up to `--pages`; page 1 failing raises, a later failure keeps what was fetched; stops on an empty page, a page with nothing new, or no next address) -> `load.py:inspect` (the table's columns and key, if it exists; they win) -> `transform.py:transform` (flatten, pick key or hash, coerce, de-duplicate) -> `load.py:upsert` (columns whose type became VARCHAR are altered first) -> `_update_fields` (new fields and columns changed to text go into the saved TOML). `--all` raises the page limit to a 10,000-page safety stop.
+`engine.py:run_api` order: `get_api` (a built-in API with no settings file is saved first by `save_api`) -> `engine.py:_stored_key` (an API with a `key_in` or secret names needs `keys.py:get(name, host)`: the API's variable, the host's variable, then the keychain (an old per-API entry moves to the host entry, then the host entry); a key shared by host adds the note "Using your saved key for <host>."; none found = error naming `lakepull key set`) -> `fetch_records` (the key is added to each request by `keys.py:apply`, same host only; follow the saved paging for up to `--pages`; page 1 failing raises, a later failure keeps what was fetched; stops on an empty page, a page with nothing new, or no next address) -> `load.py:inspect` (the table's columns and key, if it exists; they win) -> `transform.py:transform` (flatten, pick key or hash, coerce, de-duplicate) -> `load.py:upsert` (columns whose type became VARCHAR are altered first) -> `_update_fields` (new fields and columns changed to text go into the saved TOML). `--all` raises the page limit to a 10,000-page safety stop.
 
 Inside `load.py:upsert`: create table if missing -> `ALTER TABLE ADD COLUMN` for new columns -> temp `_stage` table -> insert rows -> count keys already present (updated) -> BEGIN -> `INSERT ... ON CONFLICT DO UPDATE` -> `COPY _stage TO` Parquet -> COMMIT (ROLLBACK and delete the file on error).
 
@@ -112,7 +112,7 @@ flowchart TD
     store --> write[apis.py:write: key_in only]
 ```
 
-`keys.py` holds `Placement`/`Key`, `apply` (key into headers or the address at send time), `locate` (placement search), `backend` (which keychain, and whether it answers), `get`/`store`/`remove` (environment variable, keychain). `redact.py:scrub` removes a known key from error text. `engine.py:set_key` (`key set`) reuses `keys.py:locate` when nothing says where the key goes.
+`keys.py` holds `Placement`/`Key`, `host_of`, `apply` (key into headers or the address at send time), `locate` (placement search), `backend` (which keychain, and whether it answers), `get`/`store`/`remove` (environment variable, keychain; the keychain user is the host, so every saved API on a host shares one key). `redact.py:scrub` removes a known key from error text. `engine.py:set_key` (`key set`) reuses `keys.py:locate` when nothing says where the key goes.
 
 ## Files
 
@@ -121,6 +121,6 @@ flowchart TD
 - `http.py`: session with retries (used by `run`).
 - `errors.py`: `LakepullError`.
 - `probe.py`: `ProbeResult`, the request budget client, outcomes and verdict.
-- `analyze.py`: find the records array, measure fields. `paginate.py`: pagination hints and next-page addresses.
-- `keys.py`: where a key goes, the keychain and the `LAKEPULL_KEY_<NAME>` fallback. `snippets.py`: curl / Python / JavaScript code. `redact.py`: secret masking.
+- `analyze.py`: find the records array (also inside a one-item list: path `["0", "PostOffice"]`, `dig` reads a digit step as a list index), `answer_error` (status/success saying failure inside a 200 answer, shown in the verdict), measure fields. `text.py:plural`: "1 record" / "2 records". `paginate.py`: pagination hints and next-page addresses.
+- `keys.py`: where a key goes, the keychain (user = host) and the `LAKEPULL_KEY_<NAME>` / `LAKEPULL_KEY_<HOST>` fallbacks. `snippets.py`: curl / Python / JavaScript code. `redact.py`: secret masking.
 - `report.py`: terminal, Markdown and JSON renderers, report saving. `terms.py` + `terms.json`: term explanations.

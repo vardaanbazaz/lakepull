@@ -11,6 +11,7 @@ from lakepull import apis, cli, engine, keys, probe
 from lakepull.errors import LakepullError
 from conftest import Resp, item, paged
 
+HOST = "127.0.0.1"  # the host of the test site: keys are stored under it
 KEY = "plainkey-value-77"  # has a hyphen and is short: only its place (not its look) says it is secret
 ASK = "This API needs a key. Paste it (it will be hidden), or press Enter to skip."
 
@@ -64,7 +65,7 @@ def test_prompt_flow_save_finds_place_stores_key_and_run_uses_it(cfg_ready, site
     assert asked == [ASK + "\n> "]
     assert "Found where the key goes: header X-API-Key (attempt 2 of 9)" in out.out
     assert "stored in your system keychain" in out.out
-    assert fake_keyring.store == {("lakepull", "k"): KEY}
+    assert fake_keyring.store == {("lakepull", HOST): KEY}
     api = apis.load("k")
     assert api.auth["key_in"] == "header:X-API-Key" and "key_prefix" not in api.auth
     assert KEY not in out.out + out.err
@@ -218,7 +219,7 @@ def test_no_keychain_falls_back_to_the_variable(cfg_ready, site, terminal, tmp_p
     assert cli.main(["save", "k", site.url()]) == 0
     out = capsys.readouterr().out
     assert "NOT stored anywhere" in out and "No system keychain works on this machine" in out
-    assert "LAKEPULL_KEY_K" in out and "never writes a key to a plain file" in out
+    assert "LAKEPULL_KEY_127_0_0_1" in out and "never writes a key to a plain file" in out
     assert cli.main(["run", "k"]) == 1  # nothing stored, nothing in the environment
     err = capsys.readouterr().err
     assert "no system keychain works here" in err and "LAKEPULL_KEY_K" in err
@@ -229,7 +230,7 @@ def test_environment_variable_is_used_and_beats_the_keychain(cfg_ready, site, mo
     site.route = keyed("header", "X-API-Key")
     monkeypatch.setenv("MY_KEY", KEY)
     cli.main(["save", "k", site.url(), "--key-env", "MY_KEY"])
-    fake_keyring.store[("lakepull", "k")] = "stale-value-in-keychain"
+    fake_keyring.store[("lakepull", HOST)] = "stale-value-in-keychain"
     monkeypatch.setenv("LAKEPULL_KEY_K", KEY)
     assert cli.main(["run", "k"]) == 0
     assert keys.get("k").source == "environment variable LAKEPULL_KEY_K"
@@ -247,12 +248,12 @@ def test_key_set_test_remove(cfg_ready, site, monkeypatch, fake_keyring, capsys)
     site.requests.clear()
     assert cli.main(["key", "set", "k", "--key-env", "MY_KEY"]) == 0
     assert "The key goes in the header X-API-Key" in capsys.readouterr().out and site.requests == []  # one secret name: no search
-    assert fake_keyring.store == {("lakepull", "k"): KEY}
+    assert fake_keyring.store == {("lakepull", HOST): KEY}
     assert cli.main(["run", "k"]) == 0
     capsys.readouterr()
     assert cli.main(["key", "test", "k"]) == 0
     assert "The key works" in capsys.readouterr().out
-    fake_keyring.store[("lakepull", "k")] = "revoked-key-value"
+    fake_keyring.store[("lakepull", HOST)] = "revoked-key-value"
     assert cli.main(["key", "test", "k"]) == 1
     assert "refused the key (401)" in capsys.readouterr().out
     assert cli.main(["key", "remove", "k"]) == 0
@@ -276,7 +277,7 @@ def test_key_set_prompts_hidden_and_needs_a_saved_api(cfg_ready, site, terminal,
     engine.save_api(cfg_ready, "k", site.url(), [("X-API-Key", "placeholder")])
     terminal[1].append(KEY)
     assert cli.main(["key", "set", "k"]) == 0
-    assert "hidden" in terminal[0][0] and fake_keyring.store[("lakepull", "k")] == KEY
+    assert "hidden" in terminal[0][0] and fake_keyring.store[("lakepull", HOST)] == KEY
     terminal[1].append("")
     assert cli.main(["key", "set", "k"]) == 1 and "no key entered" in capsys.readouterr().err
 
@@ -297,7 +298,7 @@ def test_key_set_with_no_keychain_prints_how_to_use_the_variable(cfg_ready, site
     capsys.readouterr()
     assert cli.main(["key", "set", "k", "--key-env", "MY_KEY"]) == 0
     out = capsys.readouterr().out
-    assert "No system keychain works on this machine" in out and "export LAKEPULL_KEY_K=your-key" in out and KEY not in out
+    assert "No system keychain works on this machine" in out and "export LAKEPULL_KEY_127_0_0_1=your-key" in out and KEY not in out
     assert_no_key_anywhere(tmp_path)
 
 

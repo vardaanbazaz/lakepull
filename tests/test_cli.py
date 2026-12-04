@@ -41,7 +41,7 @@ def test_whole_flow(cfg_ready, site, capsys, monkeypatch, tmp_path):
 
     assert cli.main(["run", "things", "--pages", "2"]) == 0
     out, err = out_err(capsys)
-    assert "fetched 4 records from 2 page(s): 4 new, 0 updated" in out and "matched on: id" in out and err == ""
+    assert "fetched 4 records from 2 pages: 4 new, 0 updated" in out and "matched on: id" in out and err == ""
 
     assert cli.main(["list"]) == 0
     out, _ = out_err(capsys)

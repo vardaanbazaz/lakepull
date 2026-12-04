@@ -19,6 +19,7 @@ import urllib3
 from lakepull import analyze, http, keys, paginate, snippets
 from lakepull.errors import LakepullError, UsageError
 from lakepull.redact import MASK, is_secret, looks_secret_value, mask_headers, mask_url
+from lakepull.text import plural
 
 MAX_PAGES = 5
 MAX_BYTES = 5_000_000
@@ -115,6 +116,7 @@ class ProbeResult:
     rate_limit: dict = field(default_factory=dict)  # headers, summary
     cors: dict = field(default_factory=dict)  # allowed, value, detail
     headers_sent: dict = field(default_factory=dict)  # secrets masked
+    answer_error: str = ""  # HTTP was 2xx but the answer itself says it failed
     notes: list = field(default_factory=list)
     snippets: dict = field(default_factory=dict)
     report_path: str | None = None
@@ -490,18 +492,16 @@ def _explore(client, url, first, rec_path, kind, records, pages, notes) -> tuple
 # ---------- verdict ----------
 
 
-def _s(n: int, word: str) -> str:
-    return f"{n} {word}{'' if n == 1 else 's'}"
-
-
 def _verdict(r: ProbeResult, sent_secret: bool) -> str:
     rec, pag = r.records, r.pagination
-    out = ["Works, with the key you gave." if sent_secret else "Works, no key needed."]
+    out = [("Reached it" if r.answer_error else "Works") + (", with the key you gave." if sent_secret else ", no key needed.")]
+    if r.answer_error:
+        out.append(f"Warning: {r.answer_error}")
     n = rec["count"]
     if rec["kind"] == "list":
-        out.append(f"Returns a list of {_s(n, 'item')}" + (" per page." if pag["style"] != "none" else "."))
+        out.append(f"Returns a list of {plural(n, 'item')}" + (" per page." if pag["style"] != "none" else "."))
     elif rec["kind"] == "values":
-        out.append(f"Returns a list of {_s(n, 'plain value')} (not records with fields).")
+        out.append(f"Returns a list of {plural(n, 'plain value')} (not records with fields).")
     elif rec["kind"] == "object":
         out.append("Returns one single item (an object), not a list.")
     else:
@@ -509,7 +509,7 @@ def _verdict(r: ProbeResult, sent_secret: bool) -> str:
     if r.fields:
         always = sum(1 for f in r.fields if f["empty_count"] == f["total"])
         word = "always empty" if rec["sampled"] > 1 else "empty"
-        total = f"{len(r.fields)} or more fields" if r.fields_truncated else _s(len(r.fields), "field")
+        total = f"{len(r.fields)} or more fields" if r.fields_truncated else plural(len(r.fields), "field")
         out.append(f"It has {total}" + (f"; {always} {'is' if always == 1 else 'are'} {word}." if always else "; none are always empty." if rec["sampled"] > 1 else "."))
     if rec["kind"] in ("list", "values"):
         if pag["style"] == "none":
@@ -597,6 +597,7 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
 
 
 def _analyze(r: ProbeResult, client: _Client, url: str, first: _Page, pages: int) -> None:
+    r.answer_error = analyze.answer_error(first.data)
     kind, path, records, note = analyze.find_records(first.data)
     if note:
         r.notes.append(note)

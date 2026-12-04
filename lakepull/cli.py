@@ -9,6 +9,7 @@ from pathlib import Path
 from lakepull import __version__, apis, config, engine, keys, probe, report
 from lakepull.errors import LakepullError, UsageError
 from lakepull.redact import looks_secret_value
+from lakepull.text import plural
 
 
 def _positive_int(text: str) -> int:
@@ -100,12 +101,12 @@ def _no_terminal_help(command: str) -> str:
     )
 
 
-def _get_key(stored_name: str | None, supplied: str | None, command: str) -> str | None:
-    """A key for an API that refused us: given with --key-env, already stored, or typed (hidden). None when skipped."""
+def _get_key(stored_name: str | None, host: str, supplied: str | None, command: str) -> str | None:
+    """A key for an API that refused us: given with --key-env, already stored (for this API or its host), or typed (hidden). None when skipped."""
     if supplied:
         return supplied
-    if stored_name and (found := keys.get(stored_name)):
-        print(f"Using the key stored for {stored_name!r} ({found.source}).")
+    if stored_name and (found := keys.get(stored_name, host)):
+        print(found.reuse_note or f"Using the key stored for {stored_name!r} ({found.source}).")
         return found.value
     if not _is_interactive():
         raise LakepullError(_no_terminal_help(command))
@@ -142,7 +143,7 @@ def cmd_save(args) -> None:
         if err.probe.outcome != "auth" or key:
             raise
         command = f"lakepull save {args.name} {args.url}"
-        value = _get_key(args.name, supplied, command)
+        value = _get_key(args.name, keys.host_of(args.url), supplied, command)
         if not value:
             raise LakepullError(f"Nothing saved for API {args.name!r}: it needs a key and none was given. Run the command again with the key, or get one from the API's documentation.") from None
         key = keys.Key(place or _find_place(value, args.url, headers), value, env)
@@ -213,34 +214,34 @@ def cmd_run(args) -> None:
     for note in res.notes:
         print(note)
     if res.fetched:
-        print(f"{res.name}: fetched {res.fetched} records from {res.pages} page(s): {res.new} new, {res.updated} updated rows written")
+        print(f"{res.name}: fetched {plural(res.fetched, 'record')} from {plural(res.pages, 'page')}: {res.new} new, {res.updated} updated; {plural(res.new + res.updated, 'row')} written")
         print(f"matched on: {res.key}{' (a hash of the whole record)' if res.key_is_hash else ''}")
         print(f"parquet: {res.parquet}")
     if res.added_columns:
         print(f"New fields found, columns added to table {res.name!r}: {', '.join(res.added_columns)}")
     if res.dropped_no_key:
-        _warn(f"{res.name}: {res.dropped_no_key} record(s) had no value for {res.key!r} and were skipped.")
+        _warn(f"{res.name}: {plural(res.dropped_no_key, 'record')} had no value for {res.key!r} and were skipped.")
     if res.not_objects:
-        _warn(f"{res.name}: {res.not_objects} item(s) were not objects and were skipped.")
+        _warn(f"{res.name}: {plural(res.not_objects, 'item')} {'was' if res.not_objects == 1 else 'were'} not objects and were skipped.")
     if res.duplicates:
-        _warn(f"{res.name}: {res.duplicates} record(s) repeated a {res.key!r} already in this batch; the last one was kept.")
+        _warn(f"{res.name}: {plural(res.duplicates, 'record')} repeated a {res.key!r} already in this batch; the last one was kept.")
     for col, (old, value) in res.widened.items():
         print(f"column {col} changed to text because of value {value} (it was {old}; existing values kept as text)")
     if res.new_fields:
-        print(f"Saved field list of {res.name!r} updated, new field(s): {', '.join(res.new_fields)}")
+        print(f"Saved field list of {res.name!r} updated, new {'field' if len(res.new_fields) == 1 else 'fields'}: {', '.join(res.new_fields)}")
 
 
 def cmd_data(args) -> None:
     cfg = config.load_or_init()
     out = engine.get_rows(cfg, args.name, args.limit)
     print(format_table(out.columns, out.rows))
-    print(f"\n{args.name}: showing {len(out.rows)} of {out.total} rows")
+    print(f"\n{args.name}: showing {len(out.rows)} of {plural(out.total, "row")}")
 
 
 def cmd_export(args) -> None:
     cfg = config.load_or_init()
     res = engine.export_api(cfg, args.name, args.format, Path(args.path).expanduser() if args.path else None)
-    print(f"{res.name}: exported {res.rows} rows as {res.format} to {res.path}")
+    print(f"{res.name}: exported {plural(res.rows, 'row')} as {res.format} to {res.path}")
 
 
 def _confirm(question: str) -> bool:
@@ -258,15 +259,19 @@ def cmd_remove(args) -> None:
     if fp.table_rows is not None or fp.parquet_dir or fp.report_dir:
         parts = []
         if fp.table_rows is not None:
-            parts.append(f"table {args.name!r} ({fp.table_rows} rows)")
+            parts.append(f"table {args.name!r} ({plural(fp.table_rows, "row")})")
         if fp.parquet_dir:
-            parts.append(f"{fp.parquet_files} Parquet file(s) in {fp.parquet_dir}")
+            parts.append(f"{plural(fp.parquet_files, 'Parquet file')} in {fp.parquet_dir}")
         if fp.report_dir:
             parts.append(f"saved reports in {fp.report_dir}")
         delete = _confirm(f"Also delete the data of {args.name!r}: {'; '.join(parts)}? Exported files are never deleted.")
+    host = engine.api_host(args.name)
     engine.remove_api(cfg, args.name, delete)
-    if keys.remove(args.name):
-        print(f"deleted the key stored for {args.name!r} in your system keychain")
+    deleted, others = engine.release_key(args.name, host)
+    if deleted:
+        print(f"deleted the key stored for {host} in your system keychain")
+    elif others:
+        print(f"kept the key stored for {host}: {', '.join(others)} still {'uses' if len(others) == 1 else 'use'} it")
     print(f"removed settings of API {args.name!r}" if fp.settings else f"API {args.name!r} had no settings file")
     print("deleted its table, Parquet files and reports" if delete else "kept its data (nothing else was deleted)")
 
@@ -301,41 +306,52 @@ def cmd_probe(args) -> int:
 
 
 def cmd_key_set(args) -> None:
-    apis.load(args.name)  # a clear error when the API is not saved
+    api_name, host = engine.key_target(args.name)
+    label = args.name if api_name else host
     value = _key_from_env(args.key_env)
     if not value:
         if not _is_interactive():
             raise LakepullError(f"cannot ask for the key here (there is no terminal to type in). Put it in an environment variable and run `lakepull key set {args.name} --key-env MY_KEY`.")
-        value = _ask_hidden(f"Paste the key for {args.name!r} (it will be hidden), or press Enter to cancel.")
+        value = _ask_hidden(f"Paste the key for {label!r} (it will be hidden), or press Enter to cancel.")
         if not value:
             raise LakepullError("no key entered; nothing was changed.")
     res = engine.set_key(args.name, value, args.key_in)
     if res.located:
         print(f"Found where the key goes: {res.placement.words} (attempt {res.located.attempts} of {keys.MAX_ATTEMPTS}).")
-    else:
+    elif res.placement:
         print(f"The key goes in the {res.placement.words}.")
     if res.stored.where == "keychain":
-        print(f"Key for {args.name!r} stored in your system keychain: {res.stored.backend.name}")
+        print(f"Key for {res.host} stored in your system keychain: {res.stored.backend.name}")
     else:
         print(f"No system keychain works on this machine: {res.stored.reason}.")
         print(f"The key was NOT stored (lakepull never writes a key to a plain file). Set the environment variable {res.stored.env} in your shell instead:")
         print(f"  export {res.stored.env}=your-key     (add the line to your shell's startup file to keep it)")
+    if res.shared_with:
+        print(f"Every saved API on {res.host} uses this key: {', '.join(res.shared_with)}.")
+    if res.without_place:
+        print(f"These do not know where their key goes yet; run `lakepull key set <name>` for each: {', '.join(res.without_place)}.")
 
 
 def cmd_key_test(args) -> int:
     res = engine.check_key(args.name)
+    if res.note:
+        print(res.note)
     print(f"{args.name}: {res.message} (key from the {res.source})")
     return 0 if res.ok else 1
 
 
 def cmd_key_remove(args) -> None:
-    apis.load(args.name)
-    if keys.remove(args.name):
-        print(f"Removed the key of {args.name!r} from your system keychain.")
+    api_name, host = engine.key_target(args.name)
+    removed = keys.remove(host)
+    if api_name:
+        removed = keys.remove(api_name) or removed  # an older per-API entry
+    users = [a.name for a in engine.apis_on_host(host)]
+    if removed:
+        print(f"Removed the key of {host} from your system keychain." + (f" {', '.join(users)} no longer {'has' if len(users) == 1 else 'have'} a key." if users else ""))
     else:
-        print(f"No key of {args.name!r} was in the system keychain.")
-    if keys.get(args.name):
-        print(f"The environment variable {keys.env_var(args.name)} is still set in your shell; unset it to stop using that key.")
+        print(f"No key of {host} was in the system keychain.")
+    if (found := keys.get(api_name or "", host)) and found.source.startswith("environment"):
+        print(f"The {found.source} is still set in your shell; unset it to stop using that key.")
 
 
 def cmd_query(args) -> None:
@@ -346,7 +362,7 @@ def cmd_query(args) -> None:
         print("ok (no result set)")
         return
     print(format_table(res.columns, res.rows))
-    print(f"\n({len(res.rows)} row{'' if len(res.rows) == 1 else 's'}{', more not shown: add a LIMIT' if res.truncated else ''})")
+    print(f"\n({plural(len(res.rows), 'row')}{', more not shown: add a LIMIT' if res.truncated else ''})")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -403,18 +419,18 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("path", nargs="?", help="file or folder (default: <data folder>/exports/<name>.<format>)")
     e.set_defaults(func=cmd_export)
 
-    k = sub.add_parser("key", help="set, test or remove the API key of a saved API")
+    k = sub.add_parser("key", help="set, test or remove the key kept for a saved API's host (name an API or a host such as api.data.gov.in)")
     ks = k.add_subparsers(dest="key_command", required=True)
     ke = ks.add_parser("set", help="store the key in the system keychain (asks, hidden)")
-    ke.add_argument("name")
+    ke.add_argument("name", help="saved API name or host")
     ke.add_argument("--key-env", metavar="VAR", help="read the API key from this environment variable (give its NAME, not the key)")
     ke.add_argument("--key-in", metavar="header:Name|query:name", help="where the key goes; skips the search")
     ke.set_defaults(func=cmd_key_set)
     kt = ks.add_parser("test", help="send one request with the stored key and say if it works")
-    kt.add_argument("name")
+    kt.add_argument("name", help="saved API name or host")
     kt.set_defaults(func=cmd_key_test)
     kr = ks.add_parser("remove", help="delete the stored key")
-    kr.add_argument("name")
+    kr.add_argument("name", help="saved API name or host")
     kr.set_defaults(func=cmd_key_remove)
 
     rm = sub.add_parser("remove", help="delete a saved API; asks before deleting its data")

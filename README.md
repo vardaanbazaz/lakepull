@@ -89,15 +89,15 @@ You never put a key in a file. When `probe` or `save` gets a 401 or 403 in a ter
 lakepull save nasa "https://api.nasa.gov/planetary/apod?count=5"      # asks for the key (hidden)
 export MY_KEY=...; lakepull save nasa <url> --key-env MY_KEY          # no terminal (scripts, CI): name the variable
 lakepull save nasa <url> --key-env MY_KEY --key-in query:api_key      # skip the search: header:<Name> or query:<name>
-lakepull key set nasa                  # (re)enter the key of a saved API, also one saved before keys existed
+lakepull key set nasa                  # (re)enter the key; name a saved API or a host (api.data.gov.in)
 lakepull key test nasa                 # one request: does the API accept the stored key?
-lakepull key remove nasa               # delete it
+lakepull key remove nasa               # delete it (every saved API on that host loses it)
 ```
 
-- **Where it is kept:** the system keychain (service `lakepull`, user = the API name), through the `keyring` library. The saved settings file records only where the key goes (`key_in = "header:X-API-Key"`). `lakepull run` uses the stored key; `lakepull show` says where it is found, never what it is.
-- **No keychain on this machine** (a server, no desktop session, locked): lakepull says so and names the backend problem. The key is then not stored anywhere, never in a plain file. Set the environment variable `LAKEPULL_KEY_<NAME>` (for `nasa`: `LAKEPULL_KEY_NASA`) in your shell, and `run` reads it. That variable is also read when a keychain exists, and wins over it.
+- **Where it is kept:** the system keychain (service `lakepull`, user = the host, for example `api.data.gov.in`), through the `keyring` library. The saved settings file records only where the key goes (`key_in = "header:X-API-Key"`). One key per host: every saved API on that host reuses it (`Using your saved key for api.data.gov.in.`), while where the key goes (`key_in`) is saved per API. Keys stored per API by earlier versions keep working and move to the host entry when first read. `lakepull run` uses the stored key; `lakepull show` says where it is found, never what it is.
+- **No keychain on this machine** (a server, no desktop session, locked): lakepull says so and names the backend problem. The key is then not stored anywhere, never in a plain file. Set the environment variable `LAKEPULL_KEY_<NAME>` (for `nasa`: `LAKEPULL_KEY_NASA`) or `LAKEPULL_KEY_<HOST>` (for `api.data.gov.in`: `LAKEPULL_KEY_API_DATA_GOV_IN`, shared by every API on it) in your shell, and `run` reads it. That variable is also read when a keychain exists, and wins over it.
 - **Code snippets** in reports read the key from `LAKEPULL_KEY_<NAME>` and print the `export` line that sets it.
 - **Hidden everywhere:** the key is never printed, never in a report, the settings file or an error message. `--key-env` takes the variable's name, not the key.
-- Removing an API with `lakepull remove` also deletes its stored key. The key is only sent to the website of the API's address, never to a redirect elsewhere.
+- Removing an API with `lakepull remove` also deletes the stored key, unless another saved API on the same host still uses it. The key is only sent to the website of the API's address, never to a redirect elsewhere.
 
 The built-in example needs no key.

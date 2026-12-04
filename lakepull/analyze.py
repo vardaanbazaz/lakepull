@@ -4,6 +4,7 @@ import json
 from collections import Counter
 
 from lakepull.redact import MASK, looks_secret_field, mask_url
+from lakepull.text import plural
 
 # Names that usually hold the records, used to recognise an empty list.
 RECORD_KEYS = {"results", "data", "items", "records", "entries", "rows", "list", "hits", "nodes", "objects"}
@@ -12,10 +13,14 @@ MAX_FIELDS = 100
 
 
 def dig(data, path):
+    """Follow a records path. A digit step into a list is an index (the "0" in ["0", "PostOffice"])."""
     for key in path:
-        if not isinstance(data, dict):
+        if isinstance(data, list) and key.isdigit():
+            data = data[int(key)] if int(key) < len(data) else None
+        elif isinstance(data, dict):
+            data = data.get(key)
+        else:
             return None
-        data = data.get(key)
     return data
 
 
@@ -39,6 +44,52 @@ def _linky(path: tuple, lst: list) -> bool:
     return all(set(x) <= LINK_FIELDS and ({"url", "href"} & set(x)) for x in lst)
 
 
+def _wrapped_records(obj: dict):
+    """(path, list) when `obj` is an envelope: one list of objects plus a few plain fields, the list's objects having more fields than the envelope has.
+
+    {"Message": "..", "Status": "..", "PostOffice": [{12 fields}, ...]} is an envelope; one real record
+    {"id": 1, "name": "x", "tags": [{"a": 1}]} is not (its tags have fewer fields than the record).
+    """
+    found = [(k, v) for k, v in obj.items() if isinstance(v, list) and v and all(isinstance(x, dict) for x in v)]
+    if len(found) != 1:
+        return None
+    key, lst = found[0]
+    others = [v for k, v in obj.items() if k != key]
+    if any(isinstance(v, (dict, list)) and v for v in others) or _linky((key,), lst):
+        return None
+    width = max(len(x) for x in lst)
+    return ((key,), lst) if width > len(others) else None
+
+
+ERROR_WORDS = {"error", "fail", "failed", "failure", "false"}
+MESSAGE_KEYS = ("message", "msg", "error", "error_message", "detail", "description", "reason")
+
+
+def answer_error(data) -> str:
+    """When the answer itself says it failed (status "Error", success false) return how it says so, else "".
+
+    Looks at the top-level object, or at the one object of a one-item list.
+    """
+    obj = data[0] if isinstance(data, list) and len(data) == 1 else data
+    if not isinstance(obj, dict):
+        return ""
+    low = {k.lower(): v for k, v in obj.items()}
+    says = ""
+    for name in ("status", "success", "ok"):
+        v = low.get(name)
+        if name == "status" and isinstance(v, str) and v.strip().lower() in ERROR_WORDS:
+            says = v.strip()
+        elif name != "status" and (v is False or (isinstance(v, str) and v.strip().lower() in ERROR_WORDS)):
+            says = f"{name} is {str(v).lower()}"
+        if says:
+            break
+    if not says:
+        return ""
+    msg = next((str(low[m]).strip() for m in MESSAGE_KEYS if isinstance(low.get(m), (str, int, float)) and str(low[m]).strip()), "")
+    msg = msg if len(msg) <= 120 else msg[:119] + "…"
+    return f"HTTP said OK, but the answer says {says}" + (f": {msg}" + ("" if msg[-1] in ".!?…" else ".") if msg else ".")
+
+
 def find_records(data):
     """Return (kind, path, records, note).
 
@@ -49,6 +100,9 @@ def find_records(data):
     if isinstance(data, list):
         if data and not all(isinstance(x, dict) for x in data):
             return "values", [], data, ""
+        if len(data) == 1 and (inner := _wrapped_records(data[0])):
+            path, lst = inner
+            return "list", ["0", *path], lst, f"The answer is a list holding 1 object; the records are the {plural(len(lst), 'item')} inside it at '{'.'.join(path)}', so that list is used."
         return "list", [], data, ""
     if isinstance(data, dict):
         cands = []  # (rank, path, list); lower rank wins

@@ -1,8 +1,10 @@
 """API keys: where a key goes in a request, where it is kept, and how to find out.
 
-A key lives in the system keychain (via `keyring`) or in the environment variable
-LAKEPULL_KEY_<NAME>. It is never written to a file by lakepull, never printed, and
-`scrub` removes it from any error text that could hold it.
+A key lives in the system keychain (via `keyring`, user = the host, for example
+api.data.gov.in, so every saved API on that host shares it) or in an environment variable
+LAKEPULL_KEY_<NAME> (one API) or LAKEPULL_KEY_<HOST>. Keys stored per API by older versions
+are still read and move to the host entry on first use. It is never written to a file by
+lakepull, never printed, and `scrub` removes it from any error text that could hold it.
 """
 
 import contextlib
@@ -52,6 +54,11 @@ class Key:
     placement: Placement
     value: str = field(repr=False)
     env: str = ""  # variable name the copy-paste code reads it from
+
+
+def host_of(url: str) -> str:
+    """The host a key belongs to: lowercase, no port, no user info. "" when the address has none."""
+    return (urlsplit(url.strip()).hostname or "").lower()
 
 
 def env_var(name: str) -> str:
@@ -175,20 +182,37 @@ def backend() -> Backend:
 class Found:
     value: str = field(repr=False)
     source: str  # plain words
+    host: str = ""
+    shared: bool = False  # True when it is the key kept for the whole host, not for this API alone
+
+    @property
+    def reuse_note(self) -> str:
+        return f"Using your saved key for {self.host}." if self.shared else ""
 
 
-def get(name: str) -> Found | None:
-    """The key of an API: the environment variable wins, then the keychain."""
+def get(name: str, host: str = "") -> Found | None:
+    """The key of an API: its own environment variable, the host's variable, then the keychain (the API's old entry, then the host's)."""
     var = env_var(name)
     if value := os.environ.get(var, "").strip():
-        return Found(value, f"environment variable {var}")
+        return Found(value, f"environment variable {var}", host)
+    if host and (value := os.environ.get(hvar := env_var(host), "").strip()):
+        return Found(value, f"environment variable {hvar}", host, True)
     try:
         import keyring
 
-        value = keyring.get_password(SERVICE, name)
+        own = keyring.get_password(SERVICE, name)
+        shared = keyring.get_password(SERVICE, host) if host else None
+        if own and host and shared in (None, own):  # an old per-API key: move it to the host entry
+            with contextlib.suppress(Exception):
+                if shared is None:
+                    keyring.set_password(SERVICE, host, own)
+                keyring.delete_password(SERVICE, name)
+            return Found(own, "system keychain", host, True)
+        if own:  # differs from the host's: it was set for this API alone, keep using it
+            return Found(own, "system keychain", host)
+        return Found(shared, "system keychain", host, True) if shared else None
     except Exception:  # noqa: BLE001 - a broken keychain is reported by `backend()`, not here
         return None
-    return Found(value, "system keychain") if value else None
 
 
 @dataclass(frozen=True)
@@ -200,7 +224,7 @@ class Stored:
 
 
 def store(name: str, value: str) -> Stored:
-    """Keep the key in the keychain. With no working keychain nothing is stored and the result says to use the variable."""
+    """Keep the key in the keychain under `name` (a host). With no working keychain nothing is stored and the result says to use the variable."""
     b = backend()
     if b.usable:
         try:
