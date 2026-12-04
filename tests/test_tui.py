@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 import keyring
 import pytest
+from textual import events
 from textual.widgets import DataTable, Input, ListView, Markdown, Static
 
 from lakepull import apis, cli, config, engine
@@ -125,31 +126,81 @@ def test_home_shows_on_open(cfg_ready, size):
         assert app.mode == "home" and app.focused is app.query_one("#box")
         box = app.query_one("#box", Input)
         assert box.placeholder == "Paste an API URL, or type a saved API's name"
-        assert text(app, "#try") == f"Try: {EXAMPLE_URL}" and EXAMPLE_URL == "https://api.postalpincode.in/pincode/110001"
-        assert text(app, "#tagline") == "See what an API really returns."
-        assert str(cfg_ready.data_dir) in text(app, "#datadir") or "~" in text(app, "#datadir")
-        assert "No saved APIs yet" in text(app, "#summary")
+        assert EXAMPLE_URL == "https://api.postalpincode.in/pincode/110001"
+        assert text(app, "#summary") == "No saved APIs yet."
+        cards = app.query(".card")
+        assert len(cards) == 1 and cards.first().has_class("empty") and app.query_one("#card_try").display  # one friendly card
         assert text(app, "#where") == "Home" and text(app, "#keys") == "? help  ctrl+q quit"
-        assert app.query_one("#logo").display is (size[1] >= 30)  # hidden under 30 rows
-        assert "lakepull" in text(app, "#logo")
         assert box.region.height >= 3 and box.region.y + box.region.height <= size[1]  # the box fits on screen
 
     drive(cfg_ready, script, size)
 
 
+def card_texts(app):
+    return {c.id.removeprefix("card_"): [str(s.render()) for s in c.query(Static)] for c in app.query(".card")}
+
+
 @SIZES
-def test_home_summary_and_recent(cfg_ready, site, capsys, size):
-    saved(site, ("bees", "cats"), run=True)
-    need_key("cats")
+def test_dashboard_cards_count_and_status_words(cfg_ready, site, capsys, size):
+    saved(site, ("bees", "cats", "dogs"), run=False)
+    assert cli.main(["run", "bees", "--pages", "3"]) == 0
+    need_key("cats")  # no key stored
+    for f in (cfg_ready.data_dir / "reports" / "dogs").glob("*"):
+        f.unlink()
 
     async def script(app, pilot):
-        assert text(app, "#summary") == "2 saved APIs  ·  10 rows  ·  1 needs attention"
-        assert "! cats: key missing" in text(app, "#attention")
-        recent = text(app, "#recent_rows")
-        assert "bees" in recent and "ran, 5 rows" in recent and "just now" in recent
-        assert app.query_one("#recent").styles.display == ("block" if size[1] >= 30 else "none")
+        cards = card_texts(app)
+        assert sorted(cards) == ["bees", "cats", "dogs"]
+        assert cards["bees"][:2] == ["bees", "✓ Working"] and cards["bees"][2] == "2 items, data"  # the first page of the probe
+        assert cards["bees"][3] == "5 rows stored  ·  updated just now"
+        assert cards["cats"][1] == "! Needs a key" and cards["dogs"][1] == "! Not checked"
+        assert cards["dogs"][3].startswith("no rows stored yet")
+        assert text(app, "#summary") == "3 saved APIs  ·  5 rows  ·  1 needs attention"
+        assert len(app.query(".c_open")) == len(app.query(".c_refresh")) == 3
+        columns = app.query_one("#cards").styles.grid_size_columns
+        assert columns == (1 if size[0] < 100 else 2)
 
     drive(cfg_ready, script, size)
+
+
+def test_dashboard_arrow_keys_move_between_cards_and_open(cfg_ready, site, capsys):
+    saved(site, ("bees", "cats", "dogs"), run=False)
+
+    async def script(app, pilot):
+        opens = list(app.query(".c_open"))
+        opens[0].focus()
+        await pilot.press("right")
+        assert app.focused.has_class("c_refresh") and app.focused.name == "bees"
+        await pilot.press("right")  # 2 cards a row at 120 columns: the next card on the same row
+        assert app.focused.has_class("c_open") and app.focused.name == "cats"
+        await pilot.press("down")  # the row below
+        assert app.focused.name == "dogs"
+        await pilot.press("left")
+        assert app.focused.name == "dogs" or app.focused.has_class("c_open")
+        await pilot.press("down")  # below the last card: the box
+        assert app.focused is app.query_one("#box")
+        app.query(".c_open").first().focus()
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert app.mode == "workspace" and app.current == "bees"
+
+    drive(cfg_ready, script, (120, 35))
+
+
+def test_dashboard_refresh_checks_the_api_again(cfg_ready, site, capsys):
+    saved(site, ("dogs",), run=False)
+    for f in (cfg_ready.data_dir / "reports" / "dogs").glob("*"):
+        f.unlink()
+
+    async def script(app, pilot):
+        assert card_texts(app)["dogs"][1] == "! Not checked"
+        app.query(".c_refresh").first().focus()
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert card_texts(app)["dogs"][1] == "✓ Working" and app.mode == "home"
+        assert app.focused.has_class("c_refresh")  # focus stays on the card after the redraw
+
+    drive(cfg_ready, script)
 
 
 @SIZES
@@ -177,7 +228,7 @@ def test_typed_name_opens_the_workspace(cfg_ready, site, capsys, size):
         await pilot.press("enter")
         await settle(app, pilot)
         assert app.mode == "workspace" and app.current == "cats"
-        assert text(app, "#rowcount") == "showing 5 of 5 rows" and app.query_one("#table", DataTable).row_count == 5
+        assert text(app, "#rowcount").startswith("showing 5 of 5 rows") and app.query_one("#table", DataTable).row_count == 5
         assert "record_hash" not in [str(c.label) for c in app.query_one("#table", DataTable).columns.values()]
         assert "Verdict" in app.query_one("#report_text", Markdown).source
         assert app.query_one("#sidebar", ListView).highlighted_child.name == "cats"
@@ -341,9 +392,147 @@ def test_data_shows_at_most_50_rows(cfg_ready, site, capsys):
     async def script(app, pilot):
         await type_in_box(app, pilot, "big")
         assert app.query_one("#table", DataTable).row_count == 50
-        assert text(app, "#rowcount") == "showing 50 of 120 rows"
+        assert text(app, "#rowcount").startswith("showing 50 of 120 rows")
 
     drive(cfg_ready, script)
+
+
+def wide_api(site):
+    """A saved, loaded API whose rows have 12 fields."""
+    site.route = lambda req: Resp({"data": [{"id": i, **{f"field{n}": f"value {n} of {i}" for n in range(1, 12)}} for i in range(1, 4)]})
+    assert cli.main(["save", "wide", site.url("/items")]) == 0
+    assert cli.main(["run", "wide"]) == 0
+
+
+def shown_columns(app):
+    return [str(c.label) for c in app.query_one("#table", DataTable).columns.values()]
+
+
+@SIZES
+def test_data_tab_shows_at_most_six_columns_and_moves_one_at_a_time(cfg_ready, site, capsys, size):
+    wide_api(site)
+
+    async def script(app, pilot):
+        await type_in_box(app, pilot, "wide")
+        await pilot.press("2")
+        first = shown_columns(app)
+        assert 2 <= len(first) <= 6 and first[0] == "id"
+        assert f"{13 - len(first)} more columns: press c to choose" in text(app, "#rowcount")  # 12 fields + ingested_at
+        await pilot.press("right")
+        assert shown_columns(app)[0] == first[1]
+        await pilot.press("left", "left")  # cannot go before the first
+        assert shown_columns(app) == first
+
+    drive(cfg_ready, script, size)
+
+
+def test_column_chooser_hides_and_shows_columns(cfg_ready, site, capsys):
+    from textual.widgets import SelectionList
+
+    from lakepull.tui.app import ColumnsDialog
+
+    wide_api(site)
+
+    async def script(app, pilot):
+        await type_in_box(app, pilot, "wide")
+        await pilot.press("2", "c")
+        assert isinstance(app.screen, ColumnsDialog)
+        picks = app.screen.query_one(SelectionList)
+        picks.deselect_all()
+        picks.select("field5")
+        picks.select("id")
+        await pilot.press("escape")
+        assert not isinstance(app.screen, ColumnsDialog)
+        assert shown_columns(app) == ["id", "field5"]
+        await pilot.press("c")
+        app.screen.query_one(SelectionList).deselect_all()
+        await pilot.press("escape")  # nothing picked: the dialog stays and says so
+        assert isinstance(app.screen, ColumnsDialog) and "at least one" in text(app.screen, "#col_err")
+        app.screen.query_one(SelectionList).select_all()
+        await pilot.click("#col_done")
+        assert shown_columns(app)[:2] == ["id", "field1"] and "more columns" in text(app, "#rowcount")
+
+    drive(cfg_ready, script, (120, 35))
+
+
+def test_enter_on_a_row_opens_the_record_and_escape_closes_it(cfg_ready, site, capsys):
+    from lakepull.tui.app import RecordDialog
+
+    wide_api(site)
+
+    async def script(app, pilot):
+        await type_in_box(app, pilot, "wide")
+        await pilot.press("2", "down", "enter")
+        assert isinstance(app.screen, RecordDialog)
+        body = text(app.screen, "#record_text")
+        assert "Row 2 of 3" in text(app.screen, ".title")
+        assert "field11" in body and "value 11 of 2" in body  # every field, not only the shown columns
+        assert app.focused is app.screen.query_one("#record_scroll")
+        await pilot.press("escape")
+        assert not isinstance(app.screen, RecordDialog) and app.query_one("#tabs").active == "data"
+
+    drive(cfg_ready, script, (80, 24))
+
+
+@pytest.mark.parametrize("mode", ["developer", "simple"])
+def test_full_report_scrolls_with_keys_and_wheel(cfg_ready, site, capsys, mode):
+    saved(site, run=False)
+
+    async def script(app, pilot):
+        await type_in_box(app, pilot, "cats")
+        if mode == "simple":
+            app.query_one("#b_full").focus()
+            await pilot.press("enter")
+        else:
+            await pilot.press("1")
+        await settle(app, pilot)
+        page = app.query_one("#report_scroll")
+        assert app.focused is page and page.max_scroll_y > 0
+        await pilot.press("down")
+        assert page.scroll_y == 1
+        await pilot.press("pagedown")
+        assert page.scroll_y > 1
+        await pilot.press("end")
+        await pilot.pause()
+        assert page.scroll_y == page.max_scroll_y
+        await pilot.press("home")
+        await pilot.pause()
+        assert page.scroll_y == 0
+        await pilot.press("pagedown")
+        await pilot.press("pageup")
+        await pilot.pause()
+        assert page.scroll_y == 0
+        page.post_message(events.MouseScrollDown(page, 1, 1, 0, 1, 0, False, False, False))
+        await pilot.pause()
+        assert page.scroll_y > 0  # the mouse wheel
+
+    drive(cfg_ready, script, (80, 24), mode=mode)
+
+
+def test_arrow_keys_move_along_a_row_of_buttons_and_enter_presses(cfg_ready, site, capsys):
+    saved(site, run=False)
+
+    async def script(app, pilot):
+        await type_in_box(app, pilot, "cats")
+        app.query_one("#b_load").focus()
+        await pilot.press("right")
+        assert app.focused.id == "b_code"  # See the data is hidden until there are rows
+        await pilot.press("left")
+        assert app.focused.id == "b_load"
+        await pilot.press("down")  # the next row of the grid (80 columns: 2 a row)
+        assert app.focused.id == "b_full"
+        await pilot.press("up")
+        assert app.focused.id in ("b_load", "b_code")
+        await pilot.press("tab")
+        assert app.focused is not None  # Tab still moves focus
+        app.query_one("#b_code").focus()
+        await pilot.press("enter")
+        assert app.query_one("#tabs").active == "snippets"
+        app.query_one("#lang_python").focus()
+        await pilot.press("right", "right", "enter")
+        assert app.lang == "curl"
+
+    drive(cfg_ready, script, (80, 24), mode="simple")
 
 
 def test_saved_api_without_report_or_data(cfg_ready, site, capsys):
@@ -444,8 +633,25 @@ def test_help_lists_the_keys_everywhere(cfg_ready, site, capsys):
 def test_help_fits_80x24(cfg_ready):
     async def script(app, pilot):
         await pilot.press("f1")
-        box = app.screen.query_one(Static)
-        assert box.region.height <= 24 and box.region.width <= 80
+        window = app.screen.query_one(".window")
+        assert window.region.y >= 0 and window.region.bottom <= 24 and window.region.width <= 80
+        assert app.screen.query_one("#h_welcome").region.bottom <= 23  # the button is not pushed off the window
+
+    drive(cfg_ready, script, (80, 24))
+
+
+def test_help_scrolls_with_keys_on_a_small_screen(cfg_ready):
+    async def script(app, pilot):
+        await pilot.press("f1")
+        page = app.screen.query_one("#help_scroll")
+        assert app.focused is page and page.max_scroll_y > 0
+        await pilot.press("pagedown")
+        await pilot.press("end")
+        await pilot.pause()
+        assert page.scroll_y == page.max_scroll_y
+        await pilot.press("home")
+        await pilot.pause()
+        assert page.scroll_y == 0
 
     drive(cfg_ready, script, (80, 24))
 

@@ -926,3 +926,44 @@ def home_info(cfg: Config) -> HomeInfo:
             events.append(Recent(s.name, latest[1], latest[0]))
     info.recent = sorted(events, key=lambda e: e.when, reverse=True)[:5]
     return info
+
+
+# ---------- Home dashboard (Phase 4d) ----------
+
+
+@dataclass
+class Card:
+    name: str
+    status: str  # "Working", "Not working", "Needs a key" or "Not checked"
+    returns: str  # "21 items, PostOffice"; "" when no working probe is saved
+    rows: int | None  # None: never run
+    updated: datetime | None  # the later of the last run and the last probe
+
+
+def _returns(r: probe.ProbeResult | None) -> str:
+    if not r or not r.ok:
+        return ""
+    rec = r.records
+    if rec["kind"] == "list":
+        steps = [s for s in rec["path"] if not s.isdigit()]
+        return plural(rec["count"], "item") + (f", {steps[-1]}" if steps else "")
+    return "1 item" if rec["kind"] == "object" else plural(rec.get("count", 0), "value") if rec["kind"] == "values" else "one value"
+
+
+def dashboard(cfg: Config) -> list[Card]:
+    """One card per saved API, from what is already on disk: the newest saved probe (.json twin, else the report's verdict), the key, the table."""
+    out = []
+    for s in list_apis(cfg):
+        r = saved_probe(cfg, s.name)
+        probed = _last_probe(cfg, s.name)
+        if key_state(s.name) == "key missing" or (r and not r.ok and r.outcome == "auth"):
+            status = "Needs a key"
+        elif r:
+            status = "Working" if r.ok and not r.answer_error else "Not working"
+        elif probed:
+            status = "Working" if probed[1].startswith("Works") else "Not working"
+        else:
+            status = "Not checked"
+        times = [t for t in (s.last_run.astimezone() if s.last_run else None, probed[0] if probed else None) if t]
+        out.append(Card(s.name, status, _returns(r), s.rows, max(times, default=None)))
+    return out

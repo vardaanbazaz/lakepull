@@ -14,7 +14,7 @@ To update an installed copy after pulling changes (this also installs Textual): 
 
 ## The screen: `lakepull`
 
-Type `lakepull` with no command in a terminal to open a full-screen view (it fits 80x24; the logo and Recent show from 30 rows). In a pipe or a script it prints the help instead; `lakepull --help` and every command work as before.
+Type `lakepull` with no command in a terminal to open a full-screen view (it fits 80x24). In a pipe or a script it prints the help instead; `lakepull --help` and every command work as before.
 
 ### Two modes
 
@@ -25,14 +25,15 @@ The mode is in `~/.config/lakepull/settings.toml` (`mode = "simple"` or `"develo
 
 ### First launch
 
-When there is no `settings.toml` a 3-step welcome opens: what lakepull does, a **Try an example** button (it probes `https://api.postalpincode.in/pincode/110001` and lands on its overview), and "Are you new to APIs?" with **Yes, keep it simple** / **No, show me everything**. **Skip** is on every step and also writes the file, so the welcome shows once. Help (`?`) and Settings have **Show the welcome again**.
+When there is no `settings.toml` a 3-step welcome opens: what lakepull does; **Try an example** (it checks `https://api.postalpincode.in/pincode/110001` and shows the verdict and 3 rows right in the welcome, with **Save this example** to keep it as a card); and "Are you new to APIs?" with **Yes, keep it simple** / **No, show me all**. **Skip** is on every step and also writes the file, so the welcome shows once. Finishing or skipping always lands on the Home dashboard. Help (`?`) and Settings have **Show the welcome again**.
 
 ### Home
 
-- The top shows the name and version, your data folder and "See what an API really returns."
-- A summary line: how many APIs you saved, how many rows in all, and how many "need attention" (a missing key, or a last probe that failed; the reasons are listed under it). A failed `run` is not recorded anywhere, so it does not show up here.
-- **Recent:** the last 5 APIs you ran or probed, what happened and when.
-- Buttons **Try the example** and **Settings**.
+Home is a dashboard.
+
+- One summary line: how many APIs you saved, how many rows in all, and how many "need attention" (a missing key, or a last check that failed). A failed `run` is not recorded anywhere, so it does not show up here.
+- A grid of cards, one per saved API (1 per row under 100 columns, 2 up to 139, 3 from 140). Each card: the name; a mark and one word: ✓ Working, ✗ Not working, ! Needs a key, ! Not checked; what it returns ("21 items, PostOffice", from the last check); rows stored; "updated 2 min ago" (the later of the last load and the last check); **Open** and **Refresh** (checks the API again and redraws the card; it does not load rows). Arrow keys move between the cards and their buttons. With no saved APIs there is one card that says what to do, with **Try the example**.
+- Below: the box, then **Try the example** and **Settings**. Your data folder is shown in Settings.
 - The big box is already focused. Paste an address (starting with `http://` or `https://`) and press Enter to check it. Type a saved API's name and press Enter to open it. Up and Down walk through saved names that match what you typed.
 
 ### Workspace
@@ -42,8 +43,10 @@ When there is no `settings.toml` a 3-step welcome opens: what lakepull does, a *
   - Buttons for an address you just tried: **Save this API** (asks for a name; it saves the check you are looking at, it does not ask the API again), **Get the code** (opens Code), **Full report** (the developer report for this one API; **Back to the simple view** returns).
   - Buttons for a saved API: **Load data now** (fetches in the background, then "Loaded N rows."), **See the data**, **Get the code**, **Full report**.
 - **Report** (Developer): the verdict, fields and explained terms. A saved API shows its latest saved report ("No report yet, press r to probe" if none).
-- **Data:** the first 50 rows of a saved API's table, `record_hash` hidden.
+- **Data:** the first 50 rows of a saved API's table, `record_hash` hidden, at most 6 columns at a time (fewer when they do not fit), with "N more columns: press c to choose". `c` opens a checklist of the columns; Left / Right show the next or previous column; Enter on a row shows the whole record as a "field: value" list (Esc closes).
 - **Code / Snippets:** copy-paste code (Python, JavaScript or curl; your default language first, buttons switch) for the API on screen. **Query:** "Coming soon" (Developer only).
+
+The look: primary buttons are filled with the accent colour, the others have accent bars at the sides; whatever has focus (a button, list item, tab, table row) is bold dark text on a light background, and a focused box gets a light frame. Green means working, yellow needs a key, red not working, everywhere.
 
 Every screen ends with one line saying what to do next ("Next: press Save this API to keep it, ..."), above the bottom line: where you are, its rows, last run, whether its key is stored, then `? help  q quit` (`ctrl+q quit` while the box has focus). Probes, loads and reads run in the background, so the screen never freezes. A key that is needed is not entered here yet: the screen tells you to run `lakepull key set ...` (or `lakepull save ...`) in a terminal. A saved API's overview comes from a `.json` file saved next to each report; an API probed before this version shows "has not been checked yet" until you press `r`.
 
@@ -52,6 +55,9 @@ Every screen ends with one line saying what to do next ("Next: press Save this A
 | `Enter` (Home) | open what is in the box |
 | `Up` / `Down` (Home) | pick a saved name that matches |
 | `Tab`, `Shift+Tab` | move between the parts of the screen |
+| arrow keys (on a button or card) | move to the button beside it, or the row above / below; `Enter` presses |
+| arrows, `PgUp` / `PgDn`, `Home` / `End`, mouse wheel | scroll the report, code, help and record windows |
+| `Enter` / `c` / `Left` `Right` (Data tab) | whole row / choose columns / next or previous column |
 | `1` `2` `3` (`4`) (workspace) | the tabs, left to right (Simple has 3) |
 | `r` (workspace) | check again: the open API, or the last address you tried |
 | `Esc` (workspace) | back to the list; `Esc` again, or `h`, goes Home |

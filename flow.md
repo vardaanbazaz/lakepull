@@ -128,18 +128,23 @@ flowchart TD
     app --> init[app.py:__init__ -> config.py:load_settings]
     app --> mount[app.py:on_mount -> refresh_view, go_home]
     mount -->|no settings.toml| wel[app.py:show_welcome -> WelcomeScreen]
-    wel -->|Try an example| ex[app.py:try_example -> enter_workspace]
-    wel -->|any way out incl. Skip| fin[app.py:finish_welcome -> apply_settings]
+    wel -->|Try an example| ex[WelcomeScreen.try_example worker -> probe_view, simple.verdict / preview]
+    wel -->|Save this example| sx[WelcomeScreen.save_example -> app.py:save_named]
+    wel -->|any way out incl. Skip| fin[app.py:finish_welcome -> apply_settings, go_home]
     set[s / Settings button: SettingsScreen] --> apply[app.py:apply_settings]
     apply --> save_s[config.py:save_settings]
     apply --> rv[app.py:refresh_view]
     mount --> lh[app.py:load_home worker]
     lh --> db[app.py:db: one lock around DuckDB work]
     db --> la[engine.py:list_apis]
-    db --> hi[engine.py:home_info]
-    hi --> la
-    hi --> lp[engine.py:_last_probe -> latest_report]
-    hi --> ks[engine.py:key_state -> keys.py:get]
+    db --> dash[engine.py:dashboard]
+    dash --> la
+    dash --> spd[engine.py:saved_probe]
+    dash --> lp[engine.py:_last_probe -> latest_report]
+    dash --> ks[engine.py:key_state -> keys.py:get]
+    lh --> fc[app.py:fill_cards -> app.py:card per Card]
+    fc -->|Open| ew
+    fc -->|Refresh| rc[app.py:refresh_card worker -> probe_view] --> lh
     box[HomeInput: Enter / Try the example button] --> sub[app.py:on_input_submitted -> submit_home / try_example]
     sub --> ew[app.py:enter_workspace worker]
     ew -->|saved API| open_api[app.py:open_api worker]
@@ -159,6 +164,11 @@ flowchart TD
     open_api --> rv
     rv --> ov[app.py:render_overview -> tui/simple.py: verdict, why, preview, warnings, checked, next_step]
     rv --> code[app.py:render_code: ProbeResult.snippets in the chosen language]
+    rows --> sd[app.py:set_data -> render_table: at most 6 columns from col_at]
+    dk[Data tab: c / Left Right / Enter] --> cd[action_columns -> ColumnsDialog -> after_columns -> render_table]
+    dk --> sh[action_shift_cols -> render_table]
+    dk --> rd[on_data_table_row_selected -> RecordDialog]
+    arrows[arrow keys on a Btn] --> mv[app.py:action_move: nearest focusable that way, else scroll the page]
     save[Save this API button: SaveDialog] --> sn[app.py:save_named]
     sn --> sa[engine.py:save_api with probe_fn = the probe on screen]
     sa --> fs[app.py:finish_save worker -> open_api]
@@ -167,11 +177,11 @@ flowchart TD
     back[h / Esc: action_home, action_back] --> mount
 ```
 
-Views in a `ContentSwitcher`. **Home** (`#home`): logo, data folder, tagline, a summary line, "needs attention" lines, Recent, the buttons **Try the example** and **Settings**, the box (`HomeInput`, focused on open), a hint line and the example address. Under 30 rows the class `compact` hides the logo and Recent. **Workspace** (`#workspace`): a sidebar `ListView` (the `@home` item, a disabled "Saved APIs" heading, then `apis/*.toml` names) and tabs. Report pane (`#report`): a `#status` line, then either `#overview` (Simple: verdict, sentences, buttons, preview `DataTable`, warnings, "Checked ...") or `#full` (the Markdown report; Simple shows it only after **Full report**, with **Back to the simple view**). Tabs: Simple = Overview, Data, Code (Query hidden, keys 1-3); Developer = Report, Data, Query, Snippets (keys 1-4). The Code/Snippets pane shows `ProbeResult.snippets[lang]` with language buttons. At the bottom, in `#footer`: `#next` (one line: what to do next; `simple.py:next_step` in Simple) and `#bar` (where, rows, last run, key state, then `? help  q quit`, or `ctrl+q quit` while an `Input` has focus; `app.py:refresh_keys` on focus and blur).
+Views in a `ContentSwitcher`. **Home** (`#home`): `#summary`, the `#cards` grid (one card per `engine.Card`: name, status mark and word, returns, rows and updated, **Open** / **Refresh**; with no saved APIs one card with **Try the example**; class `cols2`/`cols3` set by `fit_width` from the screen width), `#hint`, the box (`HomeInput`, focused on open), **Try the example** and **Settings**. **Workspace** (`#workspace`): a sidebar `ListView` (the `@home` item, a disabled "Saved APIs" heading, then `apis/*.toml` names) and tabs. Report pane (`#report`): a `#status` line, then either `#overview` (Simple: verdict, sentences, buttons, preview `DataTable`, warnings, "Checked ...") or `#full` (the Markdown report; Simple shows it only after **Full report**, with **Back to the simple view**). Tabs: Simple = Overview, Data, Code (Query hidden, keys 1-3); Developer = Report, Data, Query, Snippets (keys 1-4). The Code/Snippets pane shows `ProbeResult.snippets[lang]` with language buttons. At the bottom, in `#footer`: `#next` (one line: what to do next; `simple.py:next_step` in Simple) and `#bar` (where, rows, last run, key state, then `? help  q quit`, or `ctrl+q quit` while an `Input` has focus; `app.py:refresh_keys` on focus and blur).
 
-`refresh_view` is the one place that redraws the workspace from what the app holds (`result`, `report_md`, `note`, `rows`, settings): it sets the tab labels and which tabs show, the overview, the Code pane and the next line. A mode or language change calls it with no probe. `enter_workspace`, `open_api`, `probe`, `load_home`, `finish_save` and `load_data` are Textual workers: engine calls go through `asyncio.to_thread`, DuckDB ones through `app.py:db` (one lock). They show "Checking ..." (Simple) / "Probing ..." (Developer) / "Fetching ..." in `#status` while waiting, and an engine error (`LakepullError`) as its own sentence (any other exception as "Something went wrong: ..."). Windows (`ModalScreen`): `HelpScreen`, `WelcomeScreen` (3 steps), `SettingsScreen` (two `RadioSet`s), `SaveDialog` (name input; `app.py:save_named` returns a plain problem sentence or ""). While one is open `check_action` turns off every app key except Ctrl+Q.
+`refresh_view` is the one place that redraws the workspace from what the app holds (`result`, `report_md`, `note`, `rows`, settings): it sets the tab labels and which tabs show, the overview, the Code pane and the next line. A mode or language change calls it with no probe. `enter_workspace`, `open_api`, `probe`, `load_home`, `finish_save` and `load_data` are Textual workers: engine calls go through `asyncio.to_thread`, DuckDB ones through `app.py:db` (one lock). They show "Checking ..." (Simple) / "Probing ..." (Developer) / "Fetching ..." in `#status` while waiting, and an engine error (`LakepullError`) as its own sentence (any other exception as "Something went wrong: ..."). Windows (`ModalScreen`): `HelpScreen`, `WelcomeScreen` (3 steps; step 2 probes the example in the window), `SettingsScreen` (two `RadioSet`s, the data folder), `SaveDialog` (name input; `app.py:save_named` returns a plain problem sentence or ""), `ColumnsDialog` (Data tab column checklist), `RecordDialog` (one row as field: value). All styles are in `LakepullApp.CSS`. Every button is a `Btn`: arrow keys run `app.py:action_move` (allowed in windows too). While one is open `check_action` turns off every app key except Ctrl+Q.
 
-Keys: `Tab` / `Shift+Tab` move focus. Home: `Enter` open the box, `Up`/`Down` suggest saved names, `Esc` leave the box, `/` back to it. Workspace: `1`-`4` tabs (`action_tab`, how many depends on the mode), `r` probe again, `h` Home, `Esc` sidebar then Home. Everywhere: `s` settings, `?` / `F1` help, `q` quit (`action_quit_key`; Ctrl+Q always).
+Keys: `Tab` / `Shift+Tab` move focus. Home: `Enter` open the box, `Up`/`Down` suggest saved names, `Esc` leave the box, `/` back to it. Workspace: `1`-`4` tabs (`action_tab`, how many depends on the mode), `r` probe again, `h` Home, `Esc` sidebar then Home. Data tab: `c` columns, Left/Right `action_shift_cols` (bound on `DataView`), Enter a record. Buttons: arrows `action_move`. Everywhere: `s` settings, `?` / `F1` help, `q` quit (`action_quit_key`; Ctrl+Q always).
 
 **Settings file:** `config.py:settings_file` = `<config dir>/settings.toml` (`mode`, `language`). Missing = first launch (welcome). Written by `finish_welcome` and `apply_settings`.
 
@@ -180,7 +190,7 @@ Keys: `Tab` / `Shift+Tab` move focus. Home: `Enter` open the box, `Up`/`Down` su
 - `engine.py`: all command logic (no printing). `apis.py`: saved-API settings files and name rules.
 - `schema.py`: `Column`, identifier quoting, name cleaning, type guessing, DDL, value coercion. `transform.py`: flatten, hash key, rows. `load.py`: table inspection and upsert.
 - `http.py`: session with retries (used by `run`), and `classify` / `net_words`: a network error is a timeout, a dropped connection, a refused one, DNS or SSL, each with its own sentence (used by `probe`, `run` and `keys.py:request_status`).
-- `errors.py`: `LakepullError`. `tui/app.py`: the Textual app, Home, workspace and windows (calls `engine.py` and `config.py` settings). `tui/simple.py`: the plain-words text for Simple mode (no Textual). `engine.py:home_info` / `key_state`: the Home data; `saved_probe` / `suggest_name`: Simple mode data.
+- `errors.py`: `LakepullError`. `tui/app.py`: the Textual app, Home, workspace and windows (calls `engine.py` and `config.py` settings). `tui/simple.py`: the plain-words text for Simple mode (no Textual). `engine.py:dashboard` / `Card` / `key_state`: the Home dashboard (`home_info` is kept but no longer used by the screen); `saved_probe` / `suggest_name`: Simple mode data.
 - `probe.py`: `ProbeResult`, the request budget client, outcomes and verdict.
 - `analyze.py`: find the records array (also inside a one-item list: path `["0", "PostOffice"]`, `dig` reads a digit step as a list index), `answer_error` (status/success saying failure inside a 200 answer, shown in the verdict), measure fields. `text.py:plural`: "1 record" / "2 records". `paginate.py`: pagination hints and next-page addresses.
 - `keys.py`: where a key goes, the keychain (user = host) and the `LAKEPULL_KEY_<NAME>` / `LAKEPULL_KEY_<HOST>` fallbacks. `snippets.py`: curl / Python / JavaScript code. `redact.py`: secret masking.

@@ -121,15 +121,41 @@ def test_welcome_example_lands_on_its_overview(cfg_ready, site, monkeypatch, siz
         await pilot.click("#w_next")
         await pilot.click("#w_example")
         await settle(app, pilot)
-        assert app.screen.step == 2  # the example loads behind the window while step 3 asks
-        assert inside(app, app.screen.query_one("#w_simple")) and inside(app, app.screen.query_one("#w_skip"))
+        w = app.screen
+        assert isinstance(w, WelcomeScreen) and w.step == 1  # the preview shows inside the welcome
+        assert text(w, "#w_verdict") == "✓ This API works." and w.query_one("#w_preview", DataTable).row_count == 3
+        assert not w.query_one("#w_example").display and w.query_one("#w_save").display
+        for b in ("#w_save", "#w_next", "#w_skip", "#w_preview"):
+            assert inside(app, w.query_one(b)), b
+        await pilot.click("#w_save")
+        await settle(app, pilot)
+        assert apis.exists("myapi") and "Saved as myapi" in text(w, "#w_note") and not w.query_one("#w_save").display
+        await pilot.click("#w_next")
+        assert w.step == 2 and inside(app, w.query_one("#w_simple")) and inside(app, w.query_one("#w_skip"))
+        assert w.query_one("#w_skip").region.right <= w.query_one(".window").region.right - 1  # not cut off by the window
         await pilot.click("#w_simple")
         await settle(app, pilot)
-        assert app.mode == "workspace" and app.query_one("#tabs").active == "report"
-        assert "This API works" in text(app, "#verdict") and app.query_one("#preview", DataTable).row_count == 5
+        assert app.mode == "home" and not isinstance(app.screen, WelcomeScreen)  # lands on the dashboard
+        assert [c.id for c in app.query(".card")] == ["card_myapi"]
         assert config.load_settings() == (config.Settings("simple", "python"), False)
 
     drive(cfg_ready, script, size, mode=None)
+
+
+def test_welcome_skip_from_the_workspace_lands_on_the_dashboard(cfg_ready, site):
+    site.route = rows_route()
+
+    async def script(app, pilot):
+        await type_in_box(app, pilot, site.url("/x"))
+        assert app.mode == "workspace"
+        await pilot.press("question_mark")
+        await pilot.click("#h_welcome")
+        await settle(app, pilot)
+        await pilot.press("escape")  # Skip
+        await settle(app, pilot)
+        assert app.mode == "home" and app.focused is app.query_one("#box")
+
+    drive(cfg_ready, script, mode="simple")
 
 
 def test_help_and_settings_can_show_the_welcome_again(cfg_ready):
@@ -377,7 +403,7 @@ def test_load_data_now_then_see_the_data(cfg_ready, site, capsys):
         assert app.query_one("#table", DataTable).row_count == 5
         await pilot.click("#b_see")
         assert app.query_one("#tabs").active == "data"
-        assert text(app, "#rowcount") == "Showing 5 of 5 rows"
+        assert text(app, "#rowcount").startswith("Showing 5 of 5 rows")
 
     drive(cfg_ready, script, mode="simple")
 
@@ -524,8 +550,8 @@ def test_long_text_wraps_on_home_and_in_the_workspace(cfg_ready, site, capsys):
 
     async def home(app, pilot):
         for w in app.query("#home Static"):
-            if w.id not in ("logo", "gap"):
-                assert w.styles.height.unit.name == "AUTO" and w.region.x + w.region.width <= app.size.width, w.id
+            assert w.region.x + w.region.width <= app.size.width, w.id
+            assert w.styles.height.unit.name == "AUTO" or w.styles.text_overflow == "ellipsis", w.id  # card lines are cut with …
 
     drive(cfg_ready, home, (80, 24), mode="simple")
     drive(cfg_ready, script, (80, 24), mode="simple")
