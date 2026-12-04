@@ -39,6 +39,17 @@ async def settle(app, pilot):
         await pilot.pause()
 
 
+async def until(pilot, condition, timeout=10, what=""):
+    """Pause in short steps until condition() is true; fail with a clear message on timeout. Never rely on one pilot.pause() for timing."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not condition():
+        if loop.time() > end:
+            pytest.fail(f"timed out after {timeout}s waiting for: {what or getattr(condition, '__name__', 'condition')}")
+        await pilot.pause(0.05)
+    await settle(pilot.app, pilot)
+
+
 def text(app, query):
     return str(app.query_one(query, Static).render())
 

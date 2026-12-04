@@ -10,7 +10,7 @@ from lakepull.tui import app as tui_app
 from lakepull.tui import simple
 from lakepull.tui.app import HelpScreen, SaveDialog, SettingsScreen, WelcomeScreen
 from conftest import Resp, item, paged
-from test_tui import SIZES, drive, need_key, saved, settle, text, type_in_box
+from test_tui import SIZES, drive, need_key, saved, settle, text, type_in_box, until
 
 JARGON = re.compile(r"\b(HTTP|JSON|CORS|null|string|[Cc]ontent[- ][Tt]ype|ISO|timestamp|404|401|429)\b")
 
@@ -83,12 +83,13 @@ def test_welcome_only_on_first_launch_and_writes_settings(cfg_ready):
         assert not config.settings_file().exists()  # nothing written until it ends
         assert "lakepull shows you" in text(app.screen, "#w_text") and app.screen.query_one("#w_skip").display
         await pilot.click("#w_next")
-        assert app.screen.step == 1 and app.screen.query_one("#w_example").display and app.screen.query_one("#w_skip").display
+        await until(pilot, lambda: app.screen.step == 1, what="welcome step 1")
+        assert app.screen.query_one("#w_example").display and app.screen.query_one("#w_skip").display
         await pilot.click("#w_next")
-        assert "Are you new to APIs?" in text(app.screen, "#w_text") and app.screen.query_one("#w_skip").display
+        await until(pilot, lambda: app.screen.step == 2 and "Are you new to APIs?" in text(app.screen, "#w_text"), what="welcome step 2")
+        assert app.screen.query_one("#w_skip").display
         await pilot.click("#w_dev")
-        await settle(app, pilot)
-        assert not isinstance(app.screen, WelcomeScreen)
+        await until(pilot, lambda: not isinstance(app.screen, WelcomeScreen), what="welcome closed")
         assert config.load_settings() == (config.Settings("developer", "python"), False)
 
     drive(cfg_ready, first, mode=None)
@@ -349,18 +350,16 @@ def test_save_dialog_saves_and_the_screen_switches_to_a_saved_api(cfg_ready, sit
     async def script(app, pilot):
         await type_in_box(app, pilot, site.url("/items"))
         await pilot.click("#b_save")
-        assert isinstance(app.screen, SaveDialog)
+        await until(pilot, lambda: isinstance(app.screen, SaveDialog), what="Save dialog open")
         box = app.screen.query_one("#save_name")
         assert box.value == "myapi" and inside(app, app.screen.query_one("#save_ok"))
         box.value = "Bad Name!"
         await pilot.click("#save_ok")
-        await settle(app, pilot)
-        assert isinstance(app.screen, SaveDialog) and "not a valid API name" in text(app.screen, "#save_err")
+        await until(pilot, lambda: "not a valid API name" in text(app.screen, "#save_err"), what="bad-name error")
+        assert isinstance(app.screen, SaveDialog)
         box.value = "places"
         await pilot.click("#save_ok")
-        await settle(app, pilot)
-        await settle(app, pilot)
-        assert not isinstance(app.screen, SaveDialog)
+        await until(pilot, lambda: not isinstance(app.screen, SaveDialog) and app.current == "places", what="Save dialog closed, places open")
         assert apis.exists("places") and app.current == "places"
         assert text(app, "#ov_note") == "Saved as places." and "This API works" in text(app, "#verdict")
         assert not app.query_one("#b_save").display and app.query_one("#b_load").display and not app.query_one("#b_see").display
