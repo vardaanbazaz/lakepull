@@ -9,17 +9,17 @@ import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import duckdb
 import requests
 
-from lakepull import apis, http, load, paginate, probe, report, schema, transform
+from lakepull import apis, http, keys, load, paginate, probe, report, schema, transform
 from lakepull.analyze import dig
 from lakepull.apis import SavedApi, check_name
 from lakepull.config import Config
 from lakepull.errors import LakepullError
-from lakepull.redact import is_secret, split_secret_params
+from lakepull.redact import is_secret, mask_url, scrub, split_secret_params
 
 # Created on first use by the same logic as `lakepull save`.
 BUILTIN = {"breweries": "https://api.openbrewerydb.org/v1/breweries"}
@@ -47,6 +47,7 @@ class SaveResult:
     path: Path
     report_path: Path
     removed_secrets: list[str]  # names of secret parameters/headers that were NOT saved
+    stored: keys.Stored | None = None  # where the key went, when one was given
 
 
 def _sql_type(probe_type: str) -> str:
@@ -85,7 +86,7 @@ def _pick_key(fields: list[dict]) -> str | None:
     return None
 
 
-def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False) -> SaveResult:
+def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False, key: keys.Key | None = None) -> SaveResult:
     check_name(name)
     if apis.exists(name) and not replace:
         raise LakepullError(
@@ -97,7 +98,7 @@ def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = 
         raise LakepullError(f"API {name!r}: the address contains a username or password, which lakepull never stores. Remove it from the address.")
     headers = list(headers)
     clean_url, secret_params = split_secret_params(url)
-    result = probe_fn(url, headers, pages)
+    result = probe_fn(url, headers, pages, **({"key": key} if key else {}))
     if not result.ok:
         raise NotSaved(f"Nothing saved for API {name!r}. {result.verdict}", result)
     if result.records["kind"] != "list" or not result.fields:
@@ -120,9 +121,11 @@ def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = 
         primary_key=_pick_key(result.fields),
         auth={"needed": result.auth.get("needed", "no"), "header_names": secret_headers, "query_params": secret_params},
     )
+    if key:
+        api.auth.update(needed="yes", key_in=key.placement.text, key_prefix=key.placement.prefix)
     path = apis.write(api)
     report_path = report.save_markdown(cfg.data_dir, result, subdir=name)
-    return SaveResult(api, result, path, report_path, [*secret_headers, *secret_params])
+    return SaveResult(api, result, path, report_path, [*secret_headers, *secret_params], keys.store(name, key.value) if key else None)
 
 
 def get_api(cfg: Config, name: str, notes: list[str] | None = None, probe_fn=probe.probe) -> SavedApi:
@@ -171,16 +174,33 @@ def _fail(api: SavedApi, what: str, nxt: str) -> LakepullError:
     return LakepullError(f"API {api.name!r}: {what} {nxt}")
 
 
-def _get(session, api: SavedApi, url: str, timeout: float):
-    headers = {"Accept": "application/json", **{k: v for k, v in api.headers.items() if k.lower() != "user-agent"}}
+MAX_REDIRECTS = 3
+
+
+def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None = None):
+    base = {"Accept": "application/json", **{k: v for k, v in api.headers.items() if k.lower() != "user-agent"}}
+    secret = key.value if key else None
+    shown = lambda u: scrub(mask_url(u), secret)  # noqa: E731 - never put a key in a message
+    host = urlsplit(url).netloc
     try:
-        with session.get(url, headers=headers, timeout=timeout, stream=True) as resp:
-            body, cut = probe.read_capped(resp)
-            s, links, retry_after = resp.status_code, resp.links, resp.headers.get("Retry-After")
+        for _ in range(MAX_REDIRECTS + 1):
+            headers, send = keys.apply(key, base, url)
+            # With a key, redirects are followed by hand so the key never leaves its website.
+            with session.get(send, headers=headers, timeout=timeout, stream=True, allow_redirects=not key) as resp:
+                body, cut = probe.read_capped(resp)
+                s, links, retry_after, location = resp.status_code, resp.links, resp.headers.get("Retry-After"), resp.headers.get("Location")
+            if not (key and 300 <= s < 400 and location):
+                break
+            url = urljoin(url, location)
+            if urlsplit(url).netloc != host:
+                raise _fail(api, "the server redirected to another website.", "lakepull does not send your key there. Check the address in `lakepull show " + api.name + "`.")
     except requests.RequestException as err:
-        raise _fail(api, f"the request to {url} failed ({type(err).__name__}: {str(err)[:150]}).", "Check your internet connection and the address in `lakepull show " + api.name + "`, then run again.") from err
+        raise _fail(api, scrub(f"the request to {shown(url)} failed ({type(err).__name__}: {str(err)[:150]}).", secret), "Check your internet connection and the address in `lakepull show " + api.name + "`, then run again.") from None
+    url = shown(url)
     if s in (401, 403):
-        raise _fail(api, f"the server refused access ({s}) at {url}.", "It probably needs a key, which lakepull cannot store yet (Phase 3b), or it blocks this client. Run `lakepull probe` on the address to see what it says.")
+        if key:
+            raise _fail(api, f"the server refused the key ({s}) at {url}.", f"It may be wrong, expired or revoked. Run `lakepull key test {api.name}`, then `lakepull key set {api.name}` to replace it.")
+        raise _fail(api, f"the server refused access ({s}) at {url}.", f"It probably needs a key: run `lakepull key set {api.name}`. Or it blocks this client; `lakepull probe` on the address shows what it says.")
     if s == 404:
         raise _fail(api, f"nothing found (404) at {url}.", f"The API may have moved. Check its documentation, then save it again with `lakepull save {api.name} <new url> --replace`.")
     if s == 429:
@@ -195,7 +215,7 @@ def _get(session, api: SavedApi, url: str, timeout: float):
         raise _fail(api, f"the answer from {url} is not valid JSON.", f"The API may have changed. Run `lakepull probe {url}` to see what it returns.") from err
 
 
-def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str]) -> tuple[list, int]:
+def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str], key: keys.Key | None = None) -> tuple[list, int]:
     """Follow the saved pagination for up to `pages` pages. Returns (records, pages fetched)."""
     session = http.make_session(cfg.max_retries)
     p = api.pagination
@@ -204,7 +224,7 @@ def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str]) -> t
     n, url = 0, api.url
     while True:
         try:
-            data, links = _get(session, api, url, cfg.timeout)
+            data, links = _get(session, api, url, cfg.timeout, key)
         except LakepullError as err:
             if n == 0:
                 raise
@@ -237,17 +257,28 @@ def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str]) -> t
     return records, n
 
 
+def _stored_key(api: SavedApi) -> keys.Key | None:
+    """The key `run` sends, or None for an API that needs none. Raises when it needs one that is not here."""
+    place = api.key_placement
+    if place is None and not api.secret_names:
+        return None
+    env = keys.env_var(api.name)
+    found = keys.get(api.name)
+    if found is None:
+        b = keys.backend()
+        why = "" if b.usable else f" (no system keychain works here: {b.problem})"
+        raise _fail(api, f"it needs a key, and none is stored for it{why}.", f"Run `lakepull key set {api.name}` to enter it, or set the environment variable {env}.")
+    if place is None:
+        raise _fail(api, f"lakepull has a key for it but does not know where the key goes ({', '.join(api.secret_names)} was named when it was saved).", f"Run `lakepull key set {api.name}` again: it finds the right place.")
+    return keys.Key(place, found.value, env)
+
+
 def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.probe, all_pages: bool = False) -> RunResult:
     notes: list[str] = []
     api = get_api(cfg, name, notes, probe_fn)
-    if api.secret_names:
-        raise _fail(
-            api,
-            f"it needs secret value(s) ({', '.join(api.secret_names)}) that lakepull does not store yet.",
-            "Key support arrives in Phase 3b; until then only APIs without a key can be run.",
-        )
+    key = _stored_key(api)
     pages = MAX_ALL_PAGES if all_pages else pages if pages is not None else cfg.default_pages
-    records, n_pages = fetch_records(cfg, api, pages, notes)
+    records, n_pages = fetch_records(cfg, api, pages, notes, key)
     result = RunResult(name, n_pages, len(records), notes=notes)
     if not records:
         return result
@@ -341,12 +372,14 @@ class ShowResult:
     path: Path
     report_path: Path | None
     notes: list[str]
+    key_source: str | None = None  # where the key is kept, None when it is not found
 
 
 def show_api(cfg: Config, name: str, probe_fn=probe.probe) -> ShowResult:
     notes: list[str] = []
     api = get_api(cfg, name, notes, probe_fn)
-    return ShowResult(api, apis.api_file(name), latest_report(cfg, name), notes)
+    found = keys.get(name)
+    return ShowResult(api, apis.api_file(name), latest_report(cfg, name), notes, found.source if found else None)
 
 
 # ---------- data / query / export ----------
@@ -528,3 +561,63 @@ def remove_api(cfg: Config, name: str, delete_data: bool = False) -> Footprint:
         except (duckdb.Error, OSError) as err:
             raise LakepullError(f"API {name!r}: the settings were removed but its data could not be fully deleted ({err}). Close anything using the database and run `lakepull remove {name}` again.") from err
     return fp
+
+
+# ---------- keys ----------
+
+
+@dataclass
+class SetKeyResult:
+    placement: keys.Placement
+    located: keys.Located | None  # set when the place was searched for
+    stored: keys.Stored
+
+
+def _guess_placement(api: SavedApi) -> keys.Placement | None:
+    """An API saved with exactly one secret name already says where its key goes (not Authorization: its prefix is unknown)."""
+    headers, queries = api.auth.get("header_names", []), api.auth.get("query_params", [])
+    if len(headers) + len(queries) != 1:
+        return None
+    return keys.Placement("header", headers[0]) if headers and headers[0].lower() != "authorization" else keys.Placement("query", queries[0]) if queries else None
+
+
+def set_key(name: str, value: str, key_in: str | None = None, locate_fn=keys.locate) -> SetKeyResult:
+    """Store the key of a saved API and record where it goes (searching for it if nobody knows)."""
+    api = apis.load(name)
+    value = keys.clean_value(value)
+    located = None
+    place = keys.parse_key_in(key_in) if key_in else api.key_placement or _guess_placement(api)
+    if place is None:
+        located = locate_fn(value, api.url, list(api.headers.items()))
+        place = located.placement
+    stored = keys.store(name, value)
+    if place != api.key_placement:
+        api.auth.update(needed="yes", key_in=place.text, key_prefix=place.prefix)
+        apis.write(api)
+    return SetKeyResult(place, located, stored)
+
+
+@dataclass
+class KeyTest:
+    ok: bool
+    status: int
+    source: str
+    message: str
+
+
+def check_key(name: str) -> KeyTest:
+    """Send one request with the stored key and say whether the API accepts it."""
+    api = apis.load(name)
+    key = _stored_key(api)
+    if key is None:
+        raise LakepullError(f"API {name!r} does not use a key, so there is nothing to test.")
+    headers, url = keys.apply(key, {"Accept": "application/json", **api.headers}, api.url)
+    status = keys.request_status(url, headers, key.value)
+    source = keys.get(name).source
+    if 200 <= status < 300:
+        return KeyTest(True, status, source, f"The key works: the server answered {status}.")
+    if status in (401, 403):
+        return KeyTest(False, status, source, f"The server refused the key ({status}). It may be wrong, expired or revoked. Replace it with `lakepull key set {name}`.")
+    if status == 429:
+        return KeyTest(False, status, source, "The server says too many requests (429), so the key could not be checked. Wait a few minutes and test again.")
+    return KeyTest(False, status, source, f"The server answered {status}, so the key could not be checked.")

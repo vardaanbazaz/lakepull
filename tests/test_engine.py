@@ -196,7 +196,7 @@ def test_api_that_needs_a_key_refuses_before_any_request(cfg_ready, site):
     site.route = paged([item(1)], per_page=5)
     engine.save_api(cfg_ready, "keyed", site.url(), [("X-API-Key", "abc")])
     site.requests.clear()
-    with pytest.raises(LakepullError, match=r"API 'keyed'.*X-API-Key.*Phase 3b"):
+    with pytest.raises(LakepullError, match=r"API 'keyed': it needs a key.*lakepull key set keyed"):
         engine.run_api(cfg_ready, "keyed")
     assert site.requests == []
 

@@ -1,10 +1,14 @@
 import argparse
+import getpass
 import logging
+import os
+import re
 import sys
 from pathlib import Path
 
-from lakepull import __version__, apis, config, engine, probe, report
+from lakepull import __version__, apis, config, engine, keys, probe, report
 from lakepull.errors import LakepullError, UsageError
+from lakepull.redact import looks_secret_value
 
 
 def _positive_int(text: str) -> int:
@@ -60,9 +64,92 @@ def _key_text(api) -> str:
     return "none found. Records are matched by their full content, so a changed record becomes a new row (the old row stays)"
 
 
+# ---------- keys ----------
+
+ASK = "This API needs a key. Paste it (it will be hidden), or press Enter to skip."
+
+
+def _is_interactive() -> bool:
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
+def _ask_hidden(prompt: str) -> str:
+    try:
+        return getpass.getpass(prompt + "\n> ").strip()
+    except EOFError:
+        return ""
+
+
+def _key_from_env(var: str | None) -> str | None:
+    """The key held in the environment variable named by --key-env (the name, never the key itself, is on the command line)."""
+    if not var:
+        return None
+    shown = "***" if looks_secret_value(var) else var
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var):
+        raise UsageError(f"--key-env takes the NAME of an environment variable (for example MY_KEY), not the key itself. Got {shown!r}.")
+    value = os.environ.get(var, "").strip()
+    if not value:
+        raise UsageError(f"--key-env {shown}: that environment variable is not set (or is empty). It must hold the key; set it first, for example `export {shown}=...`.")
+    return keys.clean_value(value)
+
+
+def _no_terminal_help(command: str) -> str:
+    return (
+        "This API needs a key, and lakepull cannot ask for it here (there is no terminal to type in). "
+        f"Put the key in an environment variable, then name the variable: `export MY_KEY=...` and `{command} --key-env MY_KEY`."
+    )
+
+
+def _get_key(stored_name: str | None, supplied: str | None, command: str) -> str | None:
+    """A key for an API that refused us: given with --key-env, already stored, or typed (hidden). None when skipped."""
+    if supplied:
+        return supplied
+    if stored_name and (found := keys.get(stored_name)):
+        print(f"Using the key stored for {stored_name!r} ({found.source}).")
+        return found.value
+    if not _is_interactive():
+        raise LakepullError(_no_terminal_help(command))
+    return keys.clean_value(value) if (value := _ask_hidden(ASK)) else None
+
+
+def _find_place(value: str, url: str, headers) -> keys.Placement:
+    """Search the usual places; say which one worked."""
+    found = keys.locate(value, url, headers)
+    print(f"Found where the key goes: {found.placement.words} (attempt {found.attempts} of {keys.MAX_ATTEMPTS}).")
+    return found.placement
+
+
+def _print_stored(name: str, st: keys.Stored) -> None:
+    if st.where == "keychain":
+        print(f"  key:          stored in your system keychain: {st.backend.name}")
+        return
+    print(f"  key:          NOT stored anywhere. No system keychain works on this machine: {st.reason}.")
+    print(f"                lakepull never writes a key to a plain file. To use this API, set the environment variable {st.env} in your shell")
+    print(f"                (`export {st.env}=your-key`, or add that line to your shell's startup file). `lakepull run {name}` reads it.")
+
+
 def cmd_save(args) -> None:
     cfg = config.load_or_init()
-    res = engine.save_api(cfg, args.name, args.url, probe.parse_headers(args.header), args.pages, replace=args.replace)
+    headers = probe.parse_headers(args.header)
+    env = keys.env_var(args.name)
+    supplied = _key_from_env(args.key_env)
+    place = keys.parse_key_in(args.key_in) if args.key_in else None
+    key = keys.Key(place, supplied, env) if supplied and place else None
+    save = lambda k: engine.save_api(cfg, args.name, args.url, headers, args.pages, replace=args.replace, key=k)  # noqa: E731
+    try:
+        res = save(key)
+    except engine.NotSaved as err:
+        if err.probe.outcome != "auth" or key:
+            raise
+        command = f"lakepull save {args.name} {args.url}"
+        value = _get_key(args.name, supplied, command)
+        if not value:
+            raise LakepullError(f"Nothing saved for API {args.name!r}: it needs a key and none was given. Run the command again with the key, or get one from the API's documentation.") from None
+        key = keys.Key(place or _find_place(value, args.url, headers), value, env)
+        res = save(key)
+    else:
+        if supplied and not key:
+            print("Note: the API answered without a key, so the key was not used or stored.")
     api = res.api
     print(f"Verdict: {res.probe.verdict}\n")
     print(f"{'Replaced settings of' if args.replace else 'Saved'} API {api.name!r} to {res.path}")
@@ -72,9 +159,12 @@ def cmd_save(args) -> None:
     print(f"  fields:       {len(api.fields)} ({', '.join(f['name'] for f in api.fields[:8])}{', ...' if len(api.fields) > 8 else ''})")
     print(f"  primary key:  {_key_text(api)}")
     print(f"  headers:      {', '.join(api.headers) or '(none)'}")
+    if res.stored:
+        print(f"  key goes in:  {api.key_placement.words}")
+        _print_stored(api.name, res.stored)
     print(f"  report:       {res.report_path}")
-    if res.removed_secrets:
-        print(f"  not saved:    {', '.join(res.removed_secrets)} (secrets are never written to the settings file; key support comes in Phase 3b)")
+    if res.removed_secrets and not res.stored:
+        print(f"  not saved:    {', '.join(res.removed_secrets)} (secrets are never written to the settings file; add the key with `lakepull key set {api.name}`)")
     print(f"\nNext: lakepull run {api.name}")
 
 
@@ -104,7 +194,11 @@ def cmd_show(args) -> None:
     print(f"paging:       {_paging(api.pagination)}")
     print(f"primary key:  {_key_text(api)}")
     print(f"headers:      {', '.join(f'{k}: {v}' for k, v in api.headers.items()) or '(none)'}")
-    print(f"auth:         key needed: {api.auth.get('needed', 'no')}; secret names: {', '.join(api.secret_names) or '(none)'}; {api.auth.get('status', '')}")
+    print(f"auth:         key needed: {api.auth.get('needed', 'no')}; secret names: {', '.join(api.secret_names) or '(none)'}")
+    if place := api.key_placement:
+        print(f"key:          goes in {place.words}; {'found in the ' + res.key_source if res.key_source else 'not stored on this machine: run `lakepull key set ' + api.name + '`'}")
+    elif api.secret_names:
+        print(f"key:          needed, place not known yet: run `lakepull key set {api.name}`")
     print(f"fields:       {len(api.fields)}")
     for f in api.fields:
         print(f"  {f['name']}  {f['type']}")
@@ -171,13 +265,28 @@ def cmd_remove(args) -> None:
             parts.append(f"saved reports in {fp.report_dir}")
         delete = _confirm(f"Also delete the data of {args.name!r}: {'; '.join(parts)}? Exported files are never deleted.")
     engine.remove_api(cfg, args.name, delete)
+    if keys.remove(args.name):
+        print(f"deleted the key stored for {args.name!r} in your system keychain")
     print(f"removed settings of API {args.name!r}" if fp.settings else f"API {args.name!r} had no settings file")
     print("deleted its table, Parquet files and reports" if delete else "kept its data (nothing else was deleted)")
 
 
 def cmd_probe(args) -> int:
     cfg = config.load_or_init()
-    result = probe.probe(args.url, probe.parse_headers(args.header), args.pages)
+    headers = probe.parse_headers(args.header)
+    supplied = _key_from_env(args.key_env)
+    place = keys.parse_key_in(args.key_in) if args.key_in else None
+    env = args.key_env or "LAKEPULL_KEY"
+    key = keys.Key(place, supplied, env) if supplied and place else None
+    result = probe.probe(args.url, headers, args.pages, key=key)
+    if result.outcome == "auth" and not key:
+        value = supplied
+        if not value and _is_interactive():
+            value = keys.clean_value(v) if (v := _ask_hidden(ASK)) else None
+        if value:
+            result = probe.probe(args.url, headers, args.pages, key=keys.Key(place or _find_place(value, args.url, headers), value, env))
+    elif supplied and not key and result.ok:
+        print("Note: the API answered without a key, so the key was not used.", file=sys.stderr)
     path = report.save_markdown(cfg.data_dir, result)
     result.report_path = str(path)
     if args.json:
@@ -186,7 +295,47 @@ def cmd_probe(args) -> int:
     else:
         print(report.to_terminal(result))
         print(f"\nReport saved: {path}")
+    if result.outcome == "auth" and not supplied and not _is_interactive():
+        print("\n" + _no_terminal_help(f"lakepull probe {args.url}"), file=sys.stderr)
     return 1 if result.outcome in probe.COULD_NOT_PROBE else 0
+
+
+def cmd_key_set(args) -> None:
+    apis.load(args.name)  # a clear error when the API is not saved
+    value = _key_from_env(args.key_env)
+    if not value:
+        if not _is_interactive():
+            raise LakepullError(f"cannot ask for the key here (there is no terminal to type in). Put it in an environment variable and run `lakepull key set {args.name} --key-env MY_KEY`.")
+        value = _ask_hidden(f"Paste the key for {args.name!r} (it will be hidden), or press Enter to cancel.")
+        if not value:
+            raise LakepullError("no key entered; nothing was changed.")
+    res = engine.set_key(args.name, value, args.key_in)
+    if res.located:
+        print(f"Found where the key goes: {res.placement.words} (attempt {res.located.attempts} of {keys.MAX_ATTEMPTS}).")
+    else:
+        print(f"The key goes in the {res.placement.words}.")
+    if res.stored.where == "keychain":
+        print(f"Key for {args.name!r} stored in your system keychain: {res.stored.backend.name}")
+    else:
+        print(f"No system keychain works on this machine: {res.stored.reason}.")
+        print(f"The key was NOT stored (lakepull never writes a key to a plain file). Set the environment variable {res.stored.env} in your shell instead:")
+        print(f"  export {res.stored.env}=your-key     (add the line to your shell's startup file to keep it)")
+
+
+def cmd_key_test(args) -> int:
+    res = engine.check_key(args.name)
+    print(f"{args.name}: {res.message} (key from the {res.source})")
+    return 0 if res.ok else 1
+
+
+def cmd_key_remove(args) -> None:
+    apis.load(args.name)
+    if keys.remove(args.name):
+        print(f"Removed the key of {args.name!r} from your system keychain.")
+    else:
+        print(f"No key of {args.name!r} was in the system keychain.")
+    if keys.get(args.name):
+        print(f"The environment variable {keys.env_var(args.name)} is still set in your shell; unset it to stop using that key.")
 
 
 def cmd_query(args) -> None:
@@ -211,6 +360,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--header", action="append", default=[], metavar='"Name: value"', help="send a header, e.g. an API key (repeatable)")
     pr.add_argument("--pages", type=_pages_1_to_5, default=2, help="pages to sample, 1-5 (default 2)")
     pr.add_argument("--json", action="store_true", help="print the result as JSON")
+    pr.add_argument("--key-env", metavar="VAR", help="read the API key from this environment variable (give its NAME, not the key)")
+    pr.add_argument("--key-in", metavar="header:Name|query:name", help="where the key goes; skips the search")
     pr.set_defaults(func=cmd_probe)
 
     sv = sub.add_parser("save", help="probe an API and save it under a name")
@@ -219,6 +370,8 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--header", action="append", default=[], metavar='"Name: value"', help="send a header while probing; secrets are never saved")
     sv.add_argument("--pages", type=_pages_1_to_5, default=2, help="pages to sample, 1-5 (default 2)")
     sv.add_argument("--replace", action="store_true", help="probe again and overwrite the saved settings (the table is kept)")
+    sv.add_argument("--key-env", metavar="VAR", help="read the API key from this environment variable (give its NAME, not the key)")
+    sv.add_argument("--key-in", metavar="header:Name|query:name", help="where the key goes; skips the search")
     sv.set_defaults(func=cmd_save)
 
     sub.add_parser("list", help="saved APIs with last run and row count").set_defaults(func=cmd_list)
@@ -249,6 +402,20 @@ def build_parser() -> argparse.ArgumentParser:
         fmt.add_argument(f"--{f}", dest="format", action="store_const", const=f)
     e.add_argument("path", nargs="?", help="file or folder (default: <data folder>/exports/<name>.<format>)")
     e.set_defaults(func=cmd_export)
+
+    k = sub.add_parser("key", help="set, test or remove the API key of a saved API")
+    ks = k.add_subparsers(dest="key_command", required=True)
+    ke = ks.add_parser("set", help="store the key in the system keychain (asks, hidden)")
+    ke.add_argument("name")
+    ke.add_argument("--key-env", metavar="VAR", help="read the API key from this environment variable (give its NAME, not the key)")
+    ke.add_argument("--key-in", metavar="header:Name|query:name", help="where the key goes; skips the search")
+    ke.set_defaults(func=cmd_key_set)
+    kt = ks.add_parser("test", help="send one request with the stored key and say if it works")
+    kt.add_argument("name")
+    kt.set_defaults(func=cmd_key_test)
+    kr = ks.add_parser("remove", help="delete the stored key")
+    kr.add_argument("name")
+    kr.set_defaults(func=cmd_key_remove)
 
     rm = sub.add_parser("remove", help="delete a saved API; asks before deleting its data")
     rm.add_argument("name")

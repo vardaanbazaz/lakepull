@@ -53,7 +53,7 @@ lakepull remove cats                               # deletes the settings; asks 
 
 `save` takes the same `--header` and `--pages` options as `probe`. `save <name> <url> --replace` probes again and overwrites the saved settings (the table and its data are kept); without `--replace`, saving an existing name is refused. Names are lowercase letters, digits and underscores, starting with a letter (at most 40 characters); the name is also the table name.
 
-- **Settings file:** `<config folder>/apis/<name>.toml` (Linux: `~/.config/lakepull/apis/`): address, non-secret headers, where the records are, how paging works, the detected fields and types, and the primary key. Secrets are never written: secret headers and `?api_key=`-style parameters are left out (only their names are kept), so an API that needs a key cannot be run until key support arrives (Phase 3b).
+- **Settings file:** `<config folder>/apis/<name>.toml` (Linux: `~/.config/lakepull/apis/`): address, non-secret headers, where the records are, how paging works, the detected fields and types, and the primary key. Secrets are never written: secret headers and `?api_key=`-style parameters are left out (only their names are kept), the key is kept separately (see API keys below).
 - **Rows:** `run` updates rows that match on the primary key (an `id`, `_id`, `uuid` or `guid` field that was never empty in the probe). Without one (`show` says so in plain words) records are matched by their full content: identical records are stored once, and a changed record becomes a new row while the old row stays.
 - **Fields:** a nested object becomes columns one level deep (`address.city` is `address_city`); anything deeper, and lists, are stored as JSON text. If a later run finds new fields, columns are added, the saved field list is updated, and `run` says so. Old values are never overwritten with NULL because a field is missing. If a value does not fit its column's type, the column is changed to text (existing values kept as text) and `run` prints `column X changed to text because of value Y`. A key column cannot be changed: that run stops and writes nothing.
 - **Example:** `breweries` (OpenBreweryDB) is saved the first time you use it, by the same logic as `save`. Data already in a `breweries` table keeps working.
@@ -83,4 +83,21 @@ The config is TOML. `lakepull init` writes it with the defaults and never overwr
 
 ## API keys
 
-The built-in example needs no key. APIs that need one will read it only from an environment variable or a `.env` file, never from the config file or a saved API's settings (Phase 3b).
+You never put a key in a file. When `probe` or `save` gets a 401 or 403 in a terminal, lakepull asks: *This API needs a key. Paste it (it will be hidden), or press Enter to skip.* It then finds where the key goes by trying, in order, the header `Authorization: Bearer`, the header `X-API-Key`, then the query parameters `api_key`, `apikey`, `key`, `appid`, `access_key`, `token` (at most 8 requests, stopping at the first success) and says which one worked.
+
+```
+lakepull save nasa "https://api.nasa.gov/planetary/apod?count=5"      # asks for the key (hidden)
+export MY_KEY=...; lakepull save nasa <url> --key-env MY_KEY          # no terminal (scripts, CI): name the variable
+lakepull save nasa <url> --key-env MY_KEY --key-in query:api_key      # skip the search: header:<Name> or query:<name>
+lakepull key set nasa                  # (re)enter the key of a saved API, also one saved before keys existed
+lakepull key test nasa                 # one request: does the API accept the stored key?
+lakepull key remove nasa               # delete it
+```
+
+- **Where it is kept:** the system keychain (service `lakepull`, user = the API name), through the `keyring` library. The saved settings file records only where the key goes (`key_in = "header:X-API-Key"`). `lakepull run` uses the stored key; `lakepull show` says where it is found, never what it is.
+- **No keychain on this machine** (a server, no desktop session, locked): lakepull says so and names the backend problem. The key is then not stored anywhere, never in a plain file. Set the environment variable `LAKEPULL_KEY_<NAME>` (for `nasa`: `LAKEPULL_KEY_NASA`) in your shell, and `run` reads it. That variable is also read when a keychain exists, and wins over it.
+- **Code snippets** in reports read the key from `LAKEPULL_KEY_<NAME>` and print the `export` line that sets it.
+- **Hidden everywhere:** the key is never printed, never in a report, the settings file or an error message. `--key-env` takes the variable's name, not the key.
+- Removing an API with `lakepull remove` also deletes its stored key. The key is only sent to the website of the API's address, never to a redirect elsewhere.
+
+The built-in example needs no key.

@@ -115,7 +115,7 @@ def test_secret_header_never_printed_or_saved(cfg_ready, site, capsys):
     out, err = out_err(capsys)
     assert "hunter2" not in out + err and "X-API-Key" in out and "not saved" in out
     assert cli.main(["run", "k"]) == 1
-    assert "Phase 3b" in capsys.readouterr().err
+    assert "lakepull key set k" in capsys.readouterr().err
 
 
 def test_show_explains_matching_in_plain_words(cfg_ready, site, capsys):

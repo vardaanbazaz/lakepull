@@ -190,7 +190,7 @@ def test_401_needs_key(site):
     site.route = lambda req: Resp({"error": "no"}, status=401, headers={"WWW-Authenticate": 'Bearer realm="api"'})
     r = run(site)
     assert r.outcome == "auth" and not r.ok and r.auth["needed"] == "yes"
-    assert "--header" in r.problem["next"] and "401" in r.verdict
+    assert "--key-env" in r.problem["next"] and "401" in r.verdict
     assert r.snippets  # so the user can see how to send the key
 
 

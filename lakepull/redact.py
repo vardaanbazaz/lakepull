@@ -6,12 +6,12 @@ A short or oddly shaped secret under a harmless name is still not caught.
 """
 
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 MASK = "***"
 
 # Header and query-parameter names. Broad on purpose: a false positive only shows "***".
-_NAME = re.compile(r"authorization|cookie|key|token|secret|passw|credential|signature", re.I)
+_NAME = re.compile(r"authorization|cookie|key|token|secret|passw|credential|signature|app_?id", re.I)
 # Field names inside API responses. Narrow, so `keys_url` or `author` are not hidden.
 _FIELD = re.compile(
     r"^(api_?key|access_?token|refresh_?token|id_?token|token|secret|client_secret|password|passwd|authorization)$"
@@ -70,3 +70,12 @@ def split_secret_params(url: str) -> tuple[str, list[str]]:
         return url, []
     keep = [(k, v) for k, v in pairs if not is_secret(k, v)]
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(keep), parts.fragment)), secret
+
+
+def scrub(text: str, *secrets: str | None) -> str:
+    """Replace every known secret value (also in its URL-encoded forms) with the mask."""
+    for s in secrets:
+        if s:
+            for form in {s, quote(s), quote(s, safe=""), quote_plus(s)}:
+                text = text.replace(form, MASK)
+    return text

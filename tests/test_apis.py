@@ -26,7 +26,6 @@ def test_toml_round_trip_with_awkward_text(cfg_ready):
     )
     apis.write(api)
     back = apis.load("t")
-    assert back.auth.pop("status")  # placeholder added on write
     assert back == api
 
 

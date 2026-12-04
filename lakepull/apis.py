@@ -6,12 +6,11 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from lakepull import config
+from lakepull import config, keys
 from lakepull.errors import LakepullError
 
 NAME_RULE = "lowercase letters, digits and underscores, starting with a letter, at most 40 characters"
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
-AUTH_STATUS = "keys are not stored yet (planned for Phase 3b)"
 
 
 @dataclass
@@ -25,6 +24,10 @@ class SavedApi:
     fields: list = field(default_factory=list)  # [{name, type}] as detected when saved
     primary_key: str | None = None
     auth: dict = field(default_factory=dict)  # needed, header_names, query_params, status
+
+    @property
+    def key_placement(self) -> keys.Placement | None:
+        return keys.placement_from_saved(self.auth.get("key_in"), self.auth.get("key_prefix", ""))
 
     @property
     def secret_names(self) -> list[str]:
@@ -86,13 +89,17 @@ def to_toml(api: SavedApi) -> str:
     out.append(f"next_is_url = {'true' if p.get('next_is_url') else 'false'}")
     out += [
         "",
-        "# Filled in when key support arrives (Phase 3b). Only names are kept here.",
+        "# Only names and the place the key goes are kept here. The key itself is in your system keychain",
+        f"# or the environment variable {keys.env_var(api.name)}. Set it with `lakepull key set {api.name}`.",
         "[auth]",
         f"needed = {_s(a.get('needed', 'no'))}",
         f"header_names = {_list(a.get('header_names', []))}",
         f"query_params = {_list(a.get('query_params', []))}",
-        f"status = {_s(AUTH_STATUS)}",
     ]
+    if a.get("key_in"):
+        out.append(f"key_in = {_s(a['key_in'])}")
+        if a.get("key_prefix"):
+            out.append(f"key_prefix = {_s(a['key_prefix'])}")
     for f in api.fields:
         out += ["", "[[fields]]", f"name = {_s(f['name'])}", f"type = {_s(f['type'])}"]
     return "\n".join(out) + "\n"

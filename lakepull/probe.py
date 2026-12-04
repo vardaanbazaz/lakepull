@@ -16,9 +16,9 @@ from urllib.parse import urljoin, urlsplit
 import requests
 import urllib3
 
-from lakepull import analyze, http, paginate, snippets
+from lakepull import analyze, http, keys, paginate, snippets
 from lakepull.errors import LakepullError, UsageError
-from lakepull.redact import is_secret, looks_secret_value, mask_headers, mask_url
+from lakepull.redact import MASK, is_secret, looks_secret_value, mask_headers, mask_url
 
 MAX_PAGES = 5
 MAX_BYTES = 5_000_000
@@ -40,7 +40,7 @@ PROBLEMS = {
     "auth": (
         "This API needs a key or login ({status}).",
         "The server refused the request because it wants proof of who you are, usually an API key.{keyhint}",
-        'Get a key in the API\'s documentation (many are free), then run again with --header "Name: your-key". The documentation says which header name to use, for example Authorization: Bearer YOUR_KEY or X-API-Key: YOUR_KEY.',
+        'Get a key in the API\'s documentation (many are free), then run again in a terminal and paste it when asked (it stays hidden), or put it in an environment variable and add --key-env VARIABLE_NAME. lakepull finds where the key goes; to say it yourself add --key-in header:X-API-Key or --key-in query:api_key.',
     ),
     "rate_limited": (
         "Too many requests (429).",
@@ -231,11 +231,12 @@ def read_capped(resp) -> tuple[bytes, bool]:
 class _Client:
     """Sends at most `budget` requests. No retries. The user's headers go only to the original host."""
 
-    def __init__(self, url: str, headers: list[tuple[str, str]], timeout: float, budget: int):
+    def __init__(self, url: str, headers: list[tuple[str, str]], timeout: float, budget: int, key: keys.Key | None = None):
         self.session = http.make_session(0)  # 0 retries: a retry is an extra request
         self.host = urlsplit(url).netloc
         self.user = [(n, v) for n, v in headers if n.lower() != "user-agent"]  # lakepull's User-Agent stays
         self.timeout, self.budget, self.made = timeout, budget, 0
+        self.key = key
         self.retried = False
 
     def get(self, url: str) -> _Page:
@@ -244,12 +245,14 @@ class _Client:
                 raise _OutOfRequests
             self.made += 1
             headers = {"Accept": "application/json", "Origin": ORIGIN}
+            send = url
             if urlsplit(url).netloc == self.host:
                 headers.update(self.user)
+                headers, send = keys.apply(self.key, headers, url)  # the key never goes to another host
             start = time.perf_counter()
             try:
                 # shortcut: timeout applies per read, not to the whole download; fine for a 5 MB cap
-                with self.session.get(url, headers=headers, timeout=self.timeout, stream=True, allow_redirects=False) as resp:
+                with self.session.get(send, headers=headers, timeout=self.timeout, stream=True, allow_redirects=False) as resp:
                     body, cut = read_capped(resp)
                     page = _Page(
                         url, resp.status_code, resp.reason or HTTPStatus(resp.status_code).phrase,
@@ -529,7 +532,7 @@ def _pag_name(pag: dict) -> str:
 # ---------- main ----------
 
 
-def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout: float | None = None) -> ProbeResult:
+def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout: float | None = None, key: keys.Key | None = None) -> ProbeResult:
     """Look at `url` with at most pages+1 requests (+1 retry after a timeout). Never raises for what the server does."""
     timeout = TIMEOUT if timeout is None else timeout
     url = _check_url(url)
@@ -542,7 +545,12 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
         pages_requested=pages,
         headers_sent=mask_headers(dict(headers)),
     )
-    client = _Client(url, headers, timeout, pages + 1)
+    if key:  # only where the key goes is recorded, never its value
+        if key.placement.place == "header":
+            r.headers_sent[key.placement.name] = MASK
+        r.notes.append(f"A key was sent as the {key.placement.words}.")
+    sent_secret = bool(key) or any(is_secret(n, v) for n, v in headers)
+    client = _Client(url, headers, timeout, pages + 1, key)
     host = urlsplit(url).netloc.rsplit("@", 1)[-1]
     try:
         first = client.get(url)
@@ -557,7 +565,7 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
     if status == 429:
         _fail(r, "rate_limited", wait=_wait_text(first))
     elif status in (401, 403):
-        keyhint = " The key you sent was not accepted." if any(is_secret(n, v) for n, v in headers) else ""
+        keyhint = " The key you sent was not accepted." if sent_secret else ""
         _fail(r, "auth", status=status, keyhint=keyhint)
     elif status == 404:
         _fail(r, "not_found")
@@ -582,9 +590,9 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
         _analyze(r, client, url, first, pages)
     r.requests_made, r.retried = client.made, client.retried
     if r.response and r.outcome in ("ok", "empty", "auth", "rate_limited"):
-        r.snippets = snippets.build(url, headers, r.pagination, r.records.get("path", []), r.records.get("kind", "object"), r.records.get("count", 0))
+        r.snippets = snippets.build(url, headers, r.pagination, r.records.get("path", []), r.records.get("kind", "object"), r.records.get("count", 0), key)
     if r.ok:
-        r.verdict = _verdict(r, any(is_secret(n, v) for n, v in headers))
+        r.verdict = _verdict(r, sent_secret)
     return r
 
 

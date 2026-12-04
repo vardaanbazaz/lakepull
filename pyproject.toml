@@ -12,6 +12,7 @@ dependencies = [
     "requests>=2.31,<3",
     "duckdb>=1.1,<3",
     "platformdirs>=4,<5",
+    "keyring>=25,<26",
 ]
 
 [project.optional-dependencies]

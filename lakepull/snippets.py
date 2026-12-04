@@ -64,11 +64,20 @@ def _mode(pag: dict, kind: str) -> str:
     return "url" if pag["style"] == "link_header" or pag["next_is_url"] else "token"
 
 
-def build(url: str, headers: list[tuple[str, str]], pag: dict, rec_path: list[str], kind: str, n_records: int) -> dict[str, str]:
+def _envs(secret_h, secret_q) -> list[str]:
+    return [s[1] for s in secret_h + secret_q]
+
+
+def build(url: str, headers: list[tuple[str, str]], pag: dict, rec_path: list[str], kind: str, n_records: int, key=None) -> dict[str, str]:
+    """`key` is a keys.Key: its value is never read, the code reads the variable key.env."""
     clean, qsecret = split_secret_params(url)
     plain = [(n, v) for n, v in headers if not is_secret(n, v)]
-    secret_h = [(n, _env(n)) for n, v in headers if is_secret(n, v)]
+    secret_h = [(n, _env(n), "") for n, v in headers if is_secret(n, v)]  # (name, variable, text before the key)
     secret_q = [(n, _env(n)) for n in qsecret]
+    if key and key.placement.place == "header":
+        secret_h.append((key.placement.name, key.env, key.placement.prefix))
+    elif key:
+        secret_q.append((key.placement.name, key.env))
     args = (clean, plain, secret_h, secret_q, pag, rec_path, _mode(pag, kind), n_records)
     return {"curl": _curl(*args), "python": _python(*args), "javascript": _javascript(*args)}
 
@@ -77,13 +86,13 @@ def _curl(url, plain, secret_h, secret_q, pag, rec_path, mode, n_records):
     param = pag["param"]
     lines = []
     if secret_h or secret_q:
-        names = " ".join(f"{e}='your-value'" for _, e in secret_h + secret_q)
+        names = " ".join(f"{e}='your-value'" for e in _envs(secret_h, secret_q))
         lines.append(f"# Set your secret first (do not paste it into the command): export {names}")
 
     def cmd(address):
         parts = ["curl -s"]
         parts += [f"-H {_dq(f'{n}: {v}')}" for n, v in plain]
-        parts += [f'-H "{n}: ${e}"' for n, e in secret_h]
+        parts += [f'-H "{n}: {pre}${e}"' for n, e, pre in secret_h]
         for n, e in secret_q:
             address += ("&" if "?" in address else "?") + f"{n}=${e}"
         return " ".join(parts + [_dq(address)])
@@ -103,11 +112,11 @@ def _curl(url, plain, secret_h, secret_q, pag, rec_path, mode, n_records):
 def _python(url, plain, secret_h, secret_q, pag, rec_path, mode, n_records):
     param, key = pag["param"], pag["next_key"]
     hdr = [f"{json.dumps(n)}: {json.dumps(v)}" for n, v in plain]
-    hdr += [f"{json.dumps(n)}: os.environ[{json.dumps(e)}]" for n, e in secret_h]
+    hdr += [f"{json.dumps(n)}: " + (f"{json.dumps(pre)} + " if pre else "") + f"os.environ[{json.dumps(e)}]" for n, e, pre in secret_h]
     prm = [f"{json.dumps(n)}: os.environ[{json.dumps(e)}]" for n, e in secret_q]
     out = ["import os", "import requests", ""] if secret_h or secret_q else ["import requests", ""]
     if secret_h or secret_q:
-        out += ["# Set your secret first, in the terminal:  " + " ".join(f"export {e}='your-value'" for _, e in secret_h + secret_q), ""]
+        out += ["# Set your secret first, in the terminal:  " + " ".join(f"export {e}='your-value'" for e in _envs(secret_h, secret_q)), ""]
     shown = _drop_param(url, param) if mode in ("page", "offset", "token") else url
     out += [f"url = {json.dumps(shown)}", "headers = {" + ", ".join(hdr) + "}", "params = {" + ", ".join(prm) + "}", ""]
 
@@ -140,10 +149,10 @@ def _python(url, plain, secret_h, secret_q, pag, rec_path, mode, n_records):
 def _javascript(url, plain, secret_h, secret_q, pag, rec_path, mode, n_records):
     param, key = pag["param"], pag["next_key"]
     hdr = [f"{json.dumps(n)}: {json.dumps(v)}" for n, v in plain]
-    hdr += [f"{json.dumps(n)}: process.env[{json.dumps(e)}]" for n, e in secret_h]
+    hdr += [f"{json.dumps(n)}: " + (f"{json.dumps(pre)} + " if pre else "") + f"process.env[{json.dumps(e)}]" for n, e, pre in secret_h]
     out = ["// Node 18 or newer (fetch is built in). Save as pull.mjs and run: node pull.mjs"]
     if secret_h or secret_q:
-        out.append("// Set your secret first, in the terminal:  " + " ".join(f"export {e}='your-value'" for _, e in secret_h + secret_q))
+        out.append("// Set your secret first, in the terminal:  " + " ".join(f"export {e}='your-value'" for e in _envs(secret_h, secret_q)))
     out += [f"const url = new URL({json.dumps(url)});"]
     out += [f"url.searchParams.set({json.dumps(n)}, process.env[{json.dumps(e)}]);" for n, e in secret_q]
     out += ["const headers = {" + ", ".join(hdr) + "};", ""]

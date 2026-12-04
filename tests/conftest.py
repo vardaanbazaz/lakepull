@@ -1,11 +1,44 @@
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import keyring
 import pytest
+from keyring.backend import KeyringBackend
 
 from lakepull import config
+
+
+class FakeKeyring(KeyringBackend):
+    """In-memory keychain: tests never touch the real one."""
+
+    priority = 1
+
+    def __init__(self):
+        super().__init__()
+        self.store = {}
+
+    def get_password(self, service, username):
+        return self.store.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.store[(service, username)] = password
+
+    def delete_password(self, service, username):
+        del self.store[(service, username)]
+
+
+@pytest.fixture(autouse=True)
+def fake_keyring(monkeypatch):
+    for var in [v for v in os.environ if v.startswith("LAKEPULL_KEY")]:
+        monkeypatch.delenv(var)
+    before = keyring.get_keyring()
+    fake = FakeKeyring()
+    keyring.set_keyring(fake)
+    yield fake
+    keyring.set_keyring(before)
 
 
 @pytest.fixture(autouse=True)
