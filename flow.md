@@ -14,11 +14,11 @@
 | --- | --- | --- |
 | `init` | `cli.py:cmd_init` | `config.py:init` writes config (if absent) and creates the data folder |
 | `probe <url> [--header H]... [--pages 1-5] [--json] [--key-env VAR] [--key-in P]` | `cli.py:cmd_probe` | see "Call graph for `probe`" |
-| `save <name> <url> [--header H]... [--pages] [--replace] [--key-env VAR] [--key-in P]` | `cli.py:cmd_save` | `engine.py:save_api`; key flow below |
+| `save <name> <url> [--header H]... [--pages] [--replace] [--match F1,F2] [--key-env VAR] [--key-in P]` | `cli.py:cmd_save` | `engine.py:save_api`; key flow below |
 | `list` | `cli.py:cmd_list` | `engine.py:list_apis`, `engine.py:unsaved_builtins` |
 | `show <name>` | `cli.py:cmd_show` | `engine.py:show_api` |
 | `run <name> [--pages N \| --all]` | `cli.py:cmd_run` | `engine.py:run_api` |
-| `data <name> [--limit N]` | `cli.py:cmd_data` | `engine.py:get_rows` |
+| `data <name> [--limit N] [--all-columns]` | `cli.py:cmd_data` | `engine.py:get_rows` (leaves out `record_hash` unless `--all-columns`) |
 | `query "<SQL>"` | `cli.py:cmd_query` | `engine.py:run_query` |
 | `export <name> --csv\|--json\|--parquet [path]` | `cli.py:cmd_export` | `engine.py:export_api` |
 | `remove <name>` | `cli.py:cmd_remove` | `engine.py:footprint`, ask, `engine.py:api_host`, `engine.py:remove_api`, `engine.py:release_key` (host key kept while another saved API uses the host) |
@@ -39,6 +39,8 @@ flowchart TD
     save_api --> cols[engine.py:columns_from_probe]
     cols --> unique_name[transform.py:unique_name]
     save_api --> pick[engine.py:_pick_key]
+    save_api --> match[engine.py:_check_match: --match names must be columns]
+    save_api --> conflict[engine.py:_match_conflict: table already matched differently]
     save_api --> write[apis.py:write]
     save_api --> save_md[report.py:save_markdown]
     cmd_run[cli.py:cmd_run] --> run_api[engine.py:run_api]
@@ -52,6 +54,7 @@ flowchart TD
     fetch --> differs[paginate.py:differs]
     run_api --> inspect[load.py:inspect]
     run_api --> transform[transform.py:transform]
+    transform --> infer[schema.py:infer_type / date_order / date_note]
     transform --> flatten[transform.py:flatten]
     transform --> coerce[schema.py:coerce]
     run_api --> upsert[load.py:upsert]
@@ -60,7 +63,7 @@ flowchart TD
     upsert --> build_ddl[schema.py:build_ddl]
 ```
 
-`engine.py:run_api` order: `get_api` (a built-in API with no settings file is saved first by `save_api`) -> `engine.py:_stored_key` (an API with a `key_in` or secret names needs `keys.py:get(name, host)`: the API's variable, the host's variable, then the keychain (an old per-API entry moves to the host entry, then the host entry); a key shared by host adds the note "Using your saved key for <host>."; none found = error naming `lakepull key set`) -> `fetch_records` (the key is added to each request by `keys.py:apply`, same host only; follow the saved paging for up to `--pages`; page 1 failing raises, a later failure keeps what was fetched; stops on an empty page, a page with nothing new, or no next address) -> `load.py:inspect` (the table's columns and key, if it exists; they win) -> `transform.py:transform` (flatten, pick key or hash, coerce, de-duplicate) -> `load.py:upsert` (columns whose type became VARCHAR are altered first) -> `_update_fields` (new fields and columns changed to text go into the saved TOML). `--all` raises the page limit to a 10,000-page safety stop.
+`engine.py:run_api` order: `get_api` (a built-in API with no settings file is saved first by `save_api`) -> `engine.py:_stored_key` (an API with a `key_in` or secret names needs `keys.py:get(name, host)`: the API's variable, the host's variable, then the keychain (an old per-API entry moves to the host entry, then the host entry); a key shared by host adds the note "Using your saved key for <host>."; none found = error naming `lakepull key set`) -> `fetch_records` (the key is added to each request by `keys.py:apply`, same host only; follow the saved paging for up to `--pages`; page 1 failing raises, a later failure keeps what was fetched; stops on an empty page, a page with nothing new, or no next address) -> `load.py:inspect` (the table's columns and key column(s), if it exists; they win; a different `--match` is an error: `engine.py:_match_conflict`) -> `transform.py:transform` (flatten, key columns = the table's, else `--match`, else the id, else a hash; `schema.py:infer_type` / `date_note` for types, `schema.py:coerce`, de-duplicate on the whole key; its notes go to `RunResult.notes`) -> `load.py:upsert` (columns whose type became VARCHAR are altered first) -> `_update_fields` (new fields and columns changed to text go into the saved TOML). `--all` raises the page limit to a 10,000-page safety stop.
 
 Inside `load.py:upsert`: create table if missing -> `ALTER TABLE ADD COLUMN` for new columns -> temp `_stage` table -> insert rows -> count keys already present (updated) -> BEGIN -> `INSERT ... ON CONFLICT DO UPDATE` -> `COPY _stage TO` Parquet -> COMMIT (ROLLBACK and delete the file on error).
 
@@ -118,7 +121,7 @@ flowchart TD
 
 - `engine.py`: all command logic (no printing). `apis.py`: saved-API settings files and name rules.
 - `schema.py`: `Column`, identifier quoting, name cleaning, type guessing, DDL, value coercion. `transform.py`: flatten, hash key, rows. `load.py`: table inspection and upsert.
-- `http.py`: session with retries (used by `run`).
+- `http.py`: session with retries (used by `run`), and `classify` / `net_words`: a network error is a timeout, a dropped connection, a refused one, DNS or SSL, each with its own sentence (used by `probe`, `run` and `keys.py:request_status`).
 - `errors.py`: `LakepullError`.
 - `probe.py`: `ProbeResult`, the request budget client, outcomes and verdict.
 - `analyze.py`: find the records array (also inside a one-item list: path `["0", "PostOffice"]`, `dig` reads a digit step as a list index), `answer_error` (status/success saying failure inside a 200 answer, shown in the verdict), measure fields. `text.py:plural`: "1 record" / "2 records". `paginate.py`: pagination hints and next-page addresses.

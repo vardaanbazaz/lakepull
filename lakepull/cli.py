@@ -60,6 +60,10 @@ def _paging(p: dict) -> str:
 
 
 def _key_text(api) -> str:
+    if api.match:
+        names = ", ".join(api.match)
+        return (f"{names} (the --match fields). Two records are the same record when ALL of these have the same values: "
+                "then the newer one updates the row. A record that differs in any of them becomes a new row, and a record with one of them empty is skipped")
     if api.primary_key:
         return f"{api.primary_key} (a record with the same {api.primary_key} updates its row)"
     return "none found. Records are matched by their full content, so a changed record becomes a new row (the old row stays)"
@@ -136,7 +140,10 @@ def cmd_save(args) -> None:
     supplied = _key_from_env(args.key_env)
     place = keys.parse_key_in(args.key_in) if args.key_in else None
     key = keys.Key(place, supplied, env) if supplied and place else None
-    save = lambda k: engine.save_api(cfg, args.name, args.url, headers, args.pages, replace=args.replace, key=k)  # noqa: E731
+    match = [m.strip() for m in args.match.split(",") if m.strip()] if args.match else []
+    if args.match is not None and not match:
+        raise UsageError("--match needs the names of the fields that identify a record, separated by commas, for example --match station,pollutant_id,last_update.")
+    save = lambda k: engine.save_api(cfg, args.name, args.url, headers, args.pages, replace=args.replace, key=k, match=match)  # noqa: E731
     try:
         res = save(key)
     except engine.NotSaved as err:
@@ -219,12 +226,14 @@ def cmd_run(args) -> None:
         print(f"parquet: {res.parquet}")
     if res.added_columns:
         print(f"New fields found, columns added to table {res.name!r}: {', '.join(res.added_columns)}")
+    many = len(res.keys) > 1
     if res.dropped_no_key:
-        _warn(f"{res.name}: {plural(res.dropped_no_key, 'record')} had no value for {res.key!r} and were skipped.")
+        what = f"an empty value in at least one match field ({res.key})" if many else f"no value for {res.key!r}"
+        _warn(f"{res.name}: {plural(res.dropped_no_key, 'record')} had {what} and {'was' if res.dropped_no_key == 1 else 'were'} skipped.")
     if res.not_objects:
         _warn(f"{res.name}: {plural(res.not_objects, 'item')} {'was' if res.not_objects == 1 else 'were'} not objects and were skipped.")
     if res.duplicates:
-        _warn(f"{res.name}: {plural(res.duplicates, 'record')} repeated a {res.key!r} already in this batch; the last one was kept.")
+        _warn(f"{res.name}: {plural(res.duplicates, 'record')} repeated {'a match (' + res.key + ')' if many else 'a ' + repr(res.key)} already in this batch; the last one was kept.")
     for col, (old, value) in res.widened.items():
         print(f"column {col} changed to text because of value {value} (it was {old}; existing values kept as text)")
     if res.new_fields:
@@ -233,9 +242,11 @@ def cmd_run(args) -> None:
 
 def cmd_data(args) -> None:
     cfg = config.load_or_init()
-    out = engine.get_rows(cfg, args.name, args.limit)
+    out = engine.get_rows(cfg, args.name, args.limit, args.all_columns)
     print(format_table(out.columns, out.rows))
     print(f"\n{args.name}: showing {len(out.rows)} of {plural(out.total, "row")}")
+    if out.hidden:
+        print(f"(hidden column: {', '.join(out.hidden)}. It is lakepull's own fingerprint of each record. Add --all-columns to show it.)")
 
 
 def cmd_export(args) -> None:
@@ -385,6 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("url")
     sv.add_argument("--header", action="append", default=[], metavar='"Name: value"', help="send a header while probing; secrets are never saved")
     sv.add_argument("--pages", type=_pages_1_to_5, default=2, help="pages to sample, 1-5 (default 2)")
+    sv.add_argument("--match", metavar="field1,field2,...", help="the fields that together identify a record (a composite key, used instead of record_hash)")
     sv.add_argument("--replace", action="store_true", help="probe again and overwrite the saved settings (the table is kept)")
     sv.add_argument("--key-env", metavar="VAR", help="read the API key from this environment variable (give its NAME, not the key)")
     sv.add_argument("--key-in", metavar="header:Name|query:name", help="where the key goes; skips the search")
@@ -405,6 +417,7 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("data", help="show the first rows of an API's table")
     d.add_argument("name")
     d.add_argument("--limit", type=_positive_int, default=10, help="rows to show (default 10)")
+    d.add_argument("--all-columns", action="store_true", help="also show record_hash, lakepull's own column")
     d.set_defaults(func=cmd_data)
 
     q = sub.add_parser("query", help="run SQL on the local DuckDB (read-only)")

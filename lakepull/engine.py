@@ -91,7 +91,21 @@ def _pick_key(fields: list[dict]) -> str | None:
     return None
 
 
-def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False, key: keys.Key | None = None) -> SaveResult:
+def _check_match(name: str, match: list[str], fields: list[dict]) -> list[str]:
+    """The --match names as column names; an error naming the real columns when one is not a column of this API."""
+    have = [f["name"] for f in fields]
+    out = []
+    for m in match:
+        col = m if m in have else schema.sanitize_name(m)
+        if col not in have:
+            raise LakepullError(f"API {name!r}: --match field {m!r} is not a field of this API. Its fields are: {', '.join(have)}.")
+        if col in out:
+            raise LakepullError(f"API {name!r}: --match field {m!r} is named twice.")
+        out.append(col)
+    return out
+
+
+def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False, key: keys.Key | None = None, match: list[str] | None = None) -> SaveResult:
     check_name(name)
     if apis.exists(name) and not replace:
         raise LakepullError(
@@ -114,6 +128,9 @@ def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = 
         )
     secret_headers = [n for n, v in headers if is_secret(n, v)]
     fields = columns_from_probe(result.fields)
+    match = _check_match(name, match, fields) if match else []
+    if match and (info := load.inspect(cfg.db_path, name)) and set(info.keys) != set(match):
+        raise _match_conflict(name, info, match)
     pag = result.pagination
     api = SavedApi(
         name=name,
@@ -123,7 +140,8 @@ def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = 
         headers={n: v for n, v in headers if not is_secret(n, v)},
         pagination={k: pag.get(k) for k in ("style", "confidence", "via", "param", "next_key", "next_is_url")},
         fields=fields,
-        primary_key=_pick_key(result.fields),
+        primary_key=None if match else _pick_key(result.fields),
+        match=match,
         auth={"needed": result.auth.get("needed", "no"), "header_names": secret_headers, "query_params": secret_params},
     )
     if key:
@@ -131,6 +149,14 @@ def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = 
     path = apis.write(api)
     report_path = report.save_markdown(cfg.data_dir, result, subdir=name)
     return SaveResult(api, result, path, report_path, [*secret_headers, *secret_params], keys.store(keys.host_of(clean_url), key.value) if key else None)
+
+
+def _match_conflict(name: str, info: load.TableInfo, match: list[str]) -> LakepullError:
+    now = "a hash of the whole record" if info.keys == (schema.HASH_COLUMN,) else ", ".join(info.keys) or "nothing"
+    return LakepullError(
+        f"API {name!r}: its table is matched on {now}, and a table's matching cannot be changed after it exists, so --match {','.join(match)} would not work. "
+        f"Run `lakepull remove {name}` (it asks before deleting the data) and save again, or save under another name."
+    )
 
 
 def get_api(cfg: Config, name: str, notes: list[str] | None = None, probe_fn=probe.probe) -> SavedApi:
@@ -164,7 +190,8 @@ class RunResult:
     new: int = 0
     updated: int = 0
     parquet: Path | None = None
-    key: str = ""  # the column rows are matched on
+    key: str = ""  # the column rows are matched on (the --match columns joined by ", ")
+    keys: list[str] = field(default_factory=list)
     key_is_hash: bool = False
     added_columns: list[str] = field(default_factory=list)
     dropped_no_key: int = 0
@@ -248,9 +275,11 @@ def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None 
             if urlsplit(url).netloc != host:
                 raise _fail(api, "the server redirected to another website.", "lakepull does not send your key there. Check the address in `lakepull show " + api.name + "`.")
     except requests.RequestException as err:
-        raise _fail(api, scrub(f"the request to {shown(url)} failed ({type(err).__name__}: {str(err)[:150]}).", secret), "Check your internet connection and the address in `lakepull show " + api.name + "`, then run again.") from None
+        kind = http.classify(err)
+        nxt = {"timeout": "It may be slow or down: try again in a minute.", "dropped": "Try again in a minute; the server may be overloaded or turning away programs."}.get(kind, "Check your internet connection and the address in `lakepull show " + api.name + "`, then run again.")
+        raise _fail(api, scrub("the request failed: " + http.net_words(err, urlsplit(url).hostname or host), secret), nxt) from None
     url = shown(url)
-    if s in (401, 403):
+    if s in (401, 403) or (s == 400 and keys.answer_wants_key(body)):
         if key:
             raise _fail(api, f"the server refused the key ({s}) at {url}.", f"It may be wrong, expired or revoked. Run `lakepull key test {api.name}`, then `lakepull key set {api.name}` to replace it.")
         raise _fail(api, f"the server refused access ({s}) at {url}.", f"It probably needs a key: run `lakepull key set {api.name}`. Or it blocks this client; `lakepull probe` on the address shows what it says.")
@@ -344,16 +373,20 @@ def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.pro
 
     try:
         info = load.inspect(cfg.db_path, name)
-        if info and info.key is None:
+        if info and not info.keys:
             raise _fail(api, f"the table {name!r} in the database has no primary key, so lakepull cannot update it.", f"Rename or drop that table (`lakepull remove {name}` asks before deleting), then run again.")
-        key = (info.key if info else api.primary_key) or None
-        if key == schema.HASH_COLUMN:
-            key = None
+        if info and api.match and set(info.keys) != set(api.match):
+            raise _match_conflict(name, info, api.match)
+        key = list(info.keys) if info else api.match or ([api.primary_key] if api.primary_key else [])
+        if key == [schema.HASH_COLUMN]:
+            key = []
         try:
             t = transform.transform(records, key, info.columns if info else {})
         except LakepullError as err:
             raise _fail(api, f"{err}. Nothing was written.", f"Check the API's documentation for what its key field holds, then save it again with `lakepull save {name} <url> --replace`.") from err
-        result.key, result.key_is_hash = t.columns[0].name, key is None
+        result.keys = [c.name for c in t.columns if c.primary_key]
+        result.key, result.key_is_hash = ", ".join(result.keys), not key
+        result.notes.extend(t.notes)
         result.added_columns = [c.name for c in t.columns if info and c.name not in info.columns]
         result.dropped_no_key, result.not_objects = t.dropped_no_key, t.not_objects
         result.duplicates, result.widened = t.duplicates, t.widened
@@ -378,8 +411,8 @@ def _update_fields(api: SavedApi, columns, result: RunResult) -> None:
             api.fields.append({"name": c.name, "type": c.sql_type})
             result.new_fields.append(c.name)
             changed = True
-        elif c.name in result.widened and have[c.name]["type"] != "VARCHAR":
-            have[c.name]["type"] = "VARCHAR"
+        elif have[c.name]["type"] != c.sql_type:  # the table's real type: a text column that became TIMESTAMP, or a number that became text
+            have[c.name]["type"] = c.sql_type
             changed = True
     if changed:
         apis.write(api)
@@ -458,21 +491,24 @@ class Rows:
     rows: list[tuple]
     total: int | None = None  # rows in the table (data) or None
     truncated: bool = False
+    hidden: list[str] = field(default_factory=list)  # columns left out of `columns` on purpose
 
 
 def _order_by(cfg: Config, name: str) -> str:
     """Oldest load first, then by key: the same order every time."""
     info = load.inspect(cfg.db_path, name)
-    cols = [c for c in ("ingested_at", info.key) if c and c in info.columns]
+    cols = [c for c in ("ingested_at", *info.keys) if c in info.columns]
     return " ORDER BY " + ", ".join(schema.ident(c) for c in cols) if cols else ""
 
 
-def get_rows(cfg: Config, name: str, limit: int = 10) -> Rows:
+def get_rows(cfg: Config, name: str, limit: int = 10, all_columns: bool = False) -> Rows:
+    """The first rows of a table. `record_hash` (lakepull's own bookkeeping column) is left out unless `all_columns`."""
     _require_table(cfg, name)
     con = duckdb.connect(str(cfg.db_path), read_only=True)
     try:
         tbl = schema.ident(name)
-        cur = con.execute(f"SELECT * FROM {tbl}{_order_by(cfg, name)} LIMIT ?", [limit])
+        hide = not all_columns and schema.HASH_COLUMN in load.inspect(cfg.db_path, name).columns
+        cur = con.execute(f"SELECT *{f' EXCLUDE ({schema.ident(schema.HASH_COLUMN)})' if hide else ''} FROM {tbl}{_order_by(cfg, name)} LIMIT ?", [limit])
         cols = [d[0] for d in cur.description]
         rows = cur.fetchall()
         total = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
@@ -480,7 +516,7 @@ def get_rows(cfg: Config, name: str, limit: int = 10) -> Rows:
         raise LakepullError(f"API {name!r}: could not read its table ({err}).") from err
     finally:
         con.close()
-    return Rows(cols, rows, total)
+    return Rows(cols, rows, total, hidden=[schema.HASH_COLUMN] if hide else [])
 
 
 @dataclass
@@ -522,9 +558,9 @@ def run_query(cfg: Config, sql: str) -> QueryResult:
         tables = _tables_used(con, sql, known)
         cur = con.execute(sql)
         if cur.description is None:
-            return QueryResult([], [], None, False, tables)
+            return QueryResult([], [], None, False, tables=tables)
         rows = cur.fetchmany(MAX_QUERY_ROWS + 1)
-        return QueryResult([d[0] for d in cur.description], rows[:MAX_QUERY_ROWS], None, len(rows) > MAX_QUERY_ROWS, tables)
+        return QueryResult([d[0] for d in cur.description], rows[:MAX_QUERY_ROWS], None, len(rows) > MAX_QUERY_ROWS, tables=tables)
     except duckdb.Error as err:
         raise LakepullError(f"query failed: {err}") from err
     finally:

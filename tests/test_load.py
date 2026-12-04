@@ -22,7 +22,7 @@ def rows(cfg, sql="SELECT id, name FROM things ORDER BY id"):
 
 
 def test_upsert_idempotent(cfg_ready):
-    batch = [{"id": "1", "name": "a"}, {"id": "2", "name": "b"}]
+    batch = [{"id": "a1", "name": "a"}, {"id": "a2", "name": "b"}]
     first, second = load(cfg_ready, batch), load(cfg_ready, batch)
     assert (first.new, first.updated) == (2, 0)
     assert (second.new, second.updated) == (0, 2)
@@ -30,20 +30,20 @@ def test_upsert_idempotent(cfg_ready):
 
 
 def test_upsert_updates_changed_values_and_adds_new_columns_keeping_old_values(cfg_ready):
-    load(cfg_ready, [{"id": "1", "name": "a", "old": "keep"}])
-    load(cfg_ready, [{"id": "1", "name": "b", "extra": 5}])  # `old` not sent this time
-    assert rows(cfg_ready, "SELECT id, name, old, extra FROM things") == [("1", "b", "keep", 5)]
+    load(cfg_ready, [{"id": "a1", "name": "a", "old": "keep"}])
+    load(cfg_ready, [{"id": "a1", "name": "b", "extra": 5}])  # `old` not sent this time
+    assert rows(cfg_ready, "SELECT id, name, old, extra FROM things") == [("a1", "b", "keep", 5)]
 
 
 def test_inspect_reports_columns_and_key(cfg_ready):
     assert inspect(cfg_ready.db_path, "things") is None
-    load(cfg_ready, [{"id": "1", "n": 1}])
+    load(cfg_ready, [{"id": "a1", "n": 1}])
     info = inspect(cfg_ready.db_path, "things")
     assert info.key == "id" and info.columns == {"id": "VARCHAR", "n": "BIGINT", "ingested_at": "TIMESTAMP WITH TIME ZONE"}
 
 
 def test_parquet_contains_rows_and_is_partitioned(cfg_ready):
-    out = load(cfg_ready, [{"id": "1"}, {"id": "2"}])
+    out = load(cfg_ready, [{"id": "a1"}, {"id": "a2"}])
     n = duckdb.connect().execute("SELECT count(*) FROM read_parquet(?)", [str(out.parquet)]).fetchone()[0]
     assert n == 2
     assert out.parquet.is_relative_to(cfg_ready.lake_dir / "things")
@@ -51,18 +51,18 @@ def test_parquet_contains_rows_and_is_partitioned(cfg_ready):
 
 
 def test_parquet_names_unique_even_in_same_second(cfg_ready):
-    paths = {load(cfg_ready, [{"id": "1"}]).parquet for _ in range(5)}
+    paths = {load(cfg_ready, [{"id": "a1"}]).parquet for _ in range(5)}
     assert len(paths) == 5 and all(p.exists() for p in paths)
 
 
 def test_failed_load_rolls_back(cfg_ready, monkeypatch):
-    load(cfg_ready, [{"id": "1", "name": "a"}])
+    load(cfg_ready, [{"id": "a1", "name": "a"}])
     import lakepull.load as mod
 
     monkeypatch.setattr(mod, "parquet_path", lambda *a: cfg_ready.lake_dir / "no" / "\0bad.parquet")
     with pytest.raises(Exception):
-        load(cfg_ready, [{"id": "2", "name": "b"}])
-    assert [r[0] for r in rows(cfg_ready)] == ["1"]
+        load(cfg_ready, [{"id": "a2", "name": "b"}])
+    assert [r[0] for r in rows(cfg_ready)] == ["a1"]
 
 
 def test_identifier_validation_and_quoting():

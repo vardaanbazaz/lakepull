@@ -17,7 +17,8 @@ class Loaded(NamedTuple):
 
 class TableInfo(NamedTuple):
     columns: dict[str, str]  # column -> type, in table order
-    key: str | None  # primary-key column, if the table has one
+    key: str | None  # the primary-key column, when the key is one column
+    keys: tuple[str, ...] = ()  # every primary-key column ("record_hash", "id", or the --match fields)
 
 
 def parquet_path(lake_dir: Path, source: str, now: datetime) -> Path:
@@ -46,8 +47,8 @@ def inspect(db_path: Path, table: str) -> TableInfo | None:
         ).fetchone()
     finally:
         con.close()
-    key = pk[0][0] if pk and len(pk[0]) == 1 else None
-    return TableInfo(dict(cols), key)
+    keys = tuple(pk[0]) if pk else ()
+    return TableInfo(dict(cols), keys[0] if len(keys) == 1 else None, keys)
 
 
 def upsert(
@@ -60,16 +61,17 @@ def upsert(
 ) -> Loaded:
     """Upsert rows (already de-duplicated on the key) and write the same rows to Parquet.
 
-    `columns` are the columns the rows have, key first. The table is created if missing and gets
+    `columns` are the columns the rows have, key column(s) first (flagged primary_key). The table is created if missing and gets
     any columns it lacks. Insert and Parquet write share one transaction, so a failed Parquet
     write rolls back the DB.
     """
     now = datetime.now(timezone.utc)
-    key, tbl = columns[0], schema.ident(table)
+    tbl = schema.ident(table)
     names = [c.name for c in columns] + [INGESTED_AT.name]
+    key_names = [c.name for c in columns if c.primary_key]
     cols_sql = ", ".join(schema.ident(n) for n in names)
-    set_sql = ", ".join(f"{schema.ident(n)} = EXCLUDED.{schema.ident(n)}" for n in names[1:])
-    pk = schema.ident(key.name)
+    set_sql = ", ".join(f"{schema.ident(n)} = EXCLUDED.{schema.ident(n)}" for n in names if n not in key_names)
+    pk = ", ".join(schema.ident(n) for n in key_names)
     path = parquet_path(lake_dir, source, now)
     path.parent.mkdir(parents=True, exist_ok=True)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -93,7 +95,7 @@ def upsert(
             f"INSERT INTO _stage ({cols_sql}) VALUES ({', '.join('?' * len(names))})", full_rows
         )
         updated = con.execute(
-            f"SELECT count(*) FROM _stage WHERE {pk} IN (SELECT {pk} FROM {tbl})"
+            f"SELECT count(*) FROM _stage WHERE ({pk}) IN (SELECT ({pk}) FROM {tbl})"
         ).fetchone()[0]
         con.execute("BEGIN")
         try:

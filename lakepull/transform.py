@@ -5,7 +5,7 @@ import json
 from typing import Any, NamedTuple
 
 from lakepull.errors import LakepullError
-from lakepull.schema import HASH_COLUMN, RESERVED, Column, coerce, infer_type, sanitize_name
+from lakepull.schema import HASH_COLUMN, RESERVED, Column, coerce, date_note, date_order, infer_type, kind, sanitize_name
 
 
 class Transformed(NamedTuple):
@@ -15,6 +15,7 @@ class Transformed(NamedTuple):
     not_objects: int
     duplicates: int
     widened: dict[str, tuple[str, str]]  # column -> (old type, the value that did not fit): now VARCHAR
+    notes: list[str]  # plain sentences for the user (a date column kept as text, and why)
 
 
 def unique_name(key: str, taken) -> str:
@@ -43,14 +44,15 @@ def record_hash(rec: dict) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def transform(raw: list, key: str | None, existing: dict[str, str]) -> Transformed:
-    """`key`: the primary-key column, or None to use a hash of the whole record.
+def transform(raw: list, keys: list[str] | str | None, existing: dict[str, str]) -> Transformed:
+    """`keys`: the primary-key column(s) (one id column, or the --match fields), or None to use a hash of the whole record.
 
     `existing`: column -> type of the table already in the database ({} if none). Its types win,
     except that a column whose value does not fit becomes VARCHAR (reported in `widened`): no value is ever lost.
     Only columns present in this batch are returned, so a field the API stopped sending never
-    overwrites old values with NULL. Last record wins per key.
+    overwrites old values with NULL. Last record wins per key. A record with no value in any key column is dropped.
     """
+    keys = [keys] if isinstance(keys, str) else keys
     flats: list[dict] = []
     hashes: list[str | None] = []
     not_objects = 0
@@ -59,18 +61,30 @@ def transform(raw: list, key: str | None, existing: dict[str, str]) -> Transform
             not_objects += 1
             continue
         flats.append(flatten(rec))
-        hashes.append(record_hash(rec) if key is None else None)
+        hashes.append(record_hash(rec) if not keys else None)
 
-    key_name = key or HASH_COLUMN
-    names: list[str] = [key_name]
+    key_names = list(keys) if keys else [HASH_COLUMN]
+    names: list[str] = list(key_names)
     for flat in flats:
         names.extend(n for n in flat if n not in names)
-    if key is None:
+    if not keys:
         for flat, h in zip(flats, hashes):
             flat[HASH_COLUMN] = h
 
-    types = {n: existing.get(n) or ("VARCHAR" if n == HASH_COLUMN else infer_type(f.get(n) for f in flats)) for n in names}
-    columns = [Column(n, types[n], primary_key=(n == key_name)) for n in names]
+    values = {n: [f.get(n) for f in flats] for n in names}
+    # An API writes all its dates one way: one column with a day above 12 settles the order for the others.
+    day_first = any(kind(t) == "time" for t in existing.values()) or any(date_order(values[n]) == "day" for n in names if n not in existing)
+    types, notes = {}, []
+    for n in names:
+        if existing.get(n):
+            types[n] = existing[n]
+        elif n == HASH_COLUMN:
+            types[n] = "VARCHAR"
+        else:
+            types[n] = infer_type(values[n], day_first)
+            if types[n] == "VARCHAR" and (note := date_note(n, values[n], day_first)):
+                notes.append(note)
+    columns = [Column(n, types[n], primary_key=(n in key_names)) for n in names]
 
     widened: dict[str, tuple[str, str]] = {}
     for i, c in enumerate(columns):
@@ -89,12 +103,14 @@ def transform(raw: list, key: str | None, existing: dict[str, str]) -> Transform
 
     by_key: dict[Any, tuple] = {}
     dropped = duplicates = 0
+    width = len(key_names)
     for flat in flats:
         row = tuple(coerce(flat.get(c.name), c.sql_type) for c in columns)
-        if row[0] is None:
+        if any(v is None for v in row[:width]):
             dropped += 1
             continue
-        if row[0] in by_key:
+        k = row[:width]
+        if k in by_key:
             duplicates += 1
-        by_key[row[0]] = row
-    return Transformed(columns, list(by_key.values()), dropped, not_objects, duplicates, widened)
+        by_key[k] = row
+    return Transformed(columns, list(by_key.values()), dropped, not_objects, duplicates, widened, notes)

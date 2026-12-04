@@ -24,6 +24,7 @@ class SavedApi:
     fields: list = field(default_factory=list)  # [{name, type}] as detected when saved
     primary_key: str | None = None
     auth: dict = field(default_factory=dict)  # needed, header_names, query_params, status
+    match: list[str] = field(default_factory=list)  # --match fields: together they identify a record (used instead of primary_key)
 
     @property
     def key_placement(self) -> keys.Placement | None:
@@ -78,6 +79,8 @@ def to_toml(api: SavedApi) -> str:
     ]
     if api.primary_key:
         out.append(f"primary_key = {_s(api.primary_key)}")
+    if api.match:
+        out.append(f"match = {_list(api.match)}")
     out += ["", "[headers]", *(f"{_s(k)} = {_s(v)}" for k, v in api.headers.items())]
     out += ["", "[pagination]", f"style = {_s(p.get('style', 'none'))}", f"confidence = {_s(p.get('confidence', 'guessed'))}"]
     if p.get("via"):
@@ -133,6 +136,7 @@ def load(name: str) -> SavedApi:
             pagination=dict(raw.get("pagination", {})),
             fields=[{"name": str(f["name"]), "type": str(f["type"])} for f in raw.get("fields", [])],
             primary_key=raw.get("primary_key"),
+            match=[str(x) for x in raw.get("match", [])],
             auth=dict(raw.get("auth", {})),
         )
     except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError, KeyError, ValueError, TypeError, AttributeError) as err:

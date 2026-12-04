@@ -6,7 +6,6 @@ text, Markdown or JSON is the job of `report.py`; a web UI can use the same obje
 
 import json
 import re
-import socket
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -14,7 +13,6 @@ from http import HTTPStatus
 from urllib.parse import urljoin, urlsplit
 
 import requests
-import urllib3
 
 from lakepull import analyze, http, keys, paginate, snippets
 from lakepull.errors import LakepullError, UsageError
@@ -27,7 +25,7 @@ MAX_REDIRECTS = 3
 TIMEOUT = 20.0  # seconds per request; one retry, on timeout only
 SLOW_MS = 3000
 # Outcomes where nothing could be probed at all (exit code 1). Everything else produced a report (exit 0).
-COULD_NOT_PROBE = {"dns", "connection", "ssl", "timeout"}
+COULD_NOT_PROBE = {"dns", "connection", "dropped", "ssl", "timeout"}
 # Some servers only send CORS headers when the request says which website it comes from.
 ORIGIN = "https://lakepull.example"
 
@@ -52,6 +50,11 @@ PROBLEMS = {
         "The server did not answer in time.",
         "No reply came within {timeout:g} seconds, even after trying a second time.",
         "Try again in a minute. If it keeps happening, the API may be down or very slow. Check the API's status page or open the address in a browser.",
+    ),
+    "dropped": (
+        "The connection was dropped.",
+        "The server at '{host}' accepted the connection, then closed it before it answered ({detail}). It was not slow: it hung up.",
+        "Try again in a minute. If it keeps happening, the server may be overloaded, or it may be turning away programs like lakepull (try the address in a browser).",
     ),
     "dns": (
         "That website name could not be found.",
@@ -101,7 +104,7 @@ class ProbeResult:
     url: str  # secrets masked
     probed_at: str
     pages_requested: int
-    outcome: str = "ok"  # ok | not_found | auth | rate_limited | timeout | dns | ssl | connection | html | not_json | too_big | empty | http_error
+    outcome: str = "ok"  # ok | not_found | auth | rate_limited | timeout | dns | ssl | connection | dropped | html | not_json | too_big | empty | http_error
     ok: bool = True
     verdict: str = ""
     problem: dict | None = None  # {title, what, next}
@@ -170,7 +173,7 @@ class _NetError(Exception):
     def __init__(self, kind: str, err: Exception):
         super().__init__(type(err).__name__)  # never str(err): requests errors contain the full address, key included
         self.kind = kind
-        self.detail = _root_cause(err)
+        self.detail = http.root_cause(err)
 
 
 @dataclass
@@ -184,41 +187,6 @@ class _Page:
     cut: bool
     ms: int
     data: object = None
-
-
-def _causes(err: Exception):
-    """The error and what it wraps. requests hides the real cause behind urllib3 retry errors."""
-    stack, seen = [err], set()
-    while stack:
-        e = stack.pop()
-        if id(e) in seen:
-            continue
-        seen.add(id(e))
-        yield e
-        inner = [e.__cause__, e.__context__, getattr(e, "reason", None), *(a for a in e.args if isinstance(a, BaseException))]
-        stack.extend(x for x in inner if isinstance(x, BaseException))
-
-
-def _root_cause(err: Exception) -> str:
-    """The innermost error (e.g. 'Connection refused'), which never carries the address."""
-    inner = [e for e in _causes(err) if type(e).__module__.split(".")[0] not in ("requests", "urllib3")]
-    return f"{type(inner[-1]).__name__}: {inner[-1]}"[:200] if inner else "the server could not be reached"
-
-
-def _classify(err: Exception) -> str:
-    if isinstance(err, requests.exceptions.SSLError):
-        return "ssl"
-    chain = list(_causes(err))
-    # DNS first: urllib3's NameResolutionError is (oddly) a kind of timeout error.
-    if any(isinstance(e, (socket.gaierror, urllib3.exceptions.NameResolutionError)) for e in chain):
-        return "dns"
-    # Not urllib3's TimeoutError: its NewConnectionError ("refused") is a subclass of it.
-    if any(isinstance(e, (requests.Timeout, TimeoutError, urllib3.exceptions.ReadTimeoutError)) for e in chain):
-        return "timeout"  # TimeoutError is socket.timeout
-    text = str(err).lower()
-    if any(p in text for p in ("name or service not known", "failed to resolve", "nodename nor servname", "getaddrinfo failed", "name resolution")):
-        return "dns"
-    return "connection"
 
 
 def read_capped(resp) -> tuple[bytes, bool]:
@@ -261,7 +229,7 @@ class _Client:
                         resp.headers, resp.links, body, cut, round((time.perf_counter() - start) * 1000),
                     )
             except requests.RequestException as err:
-                net = _NetError(_classify(err), err)
+                net = _NetError(http.classify(err), err)
                 if net.kind == "timeout" and not self.retried:
                     self.retried = True  # the one retry; it is on top of the page budget
                     self.budget += 1
@@ -324,7 +292,9 @@ def _fill_response(r: ProbeResult, page: _Page) -> None:
     }
     h = page.headers
     www = h.get("WWW-Authenticate")
-    if page.status == 401:
+    if page.status == 400 and keys.answer_wants_key(page.body):
+        r.auth = {"needed": "yes", "detail": "The server answered 400 and its message says a key or authorization is missing."}
+    elif page.status == 401:
         r.auth = {"needed": "yes", "detail": "The server answered 401, which means it wants a key or login." + (f" It asked for: {www}." if www else "")}
     elif page.status == 403:
         r.auth = {"needed": "probably", "detail": "The server answered 403, which usually means a key is needed, or you are blocked."}
@@ -564,7 +534,7 @@ def probe(url: str, headers: list[tuple[str, str]] = (), pages: int = 2, timeout
 
     if status == 429:
         _fail(r, "rate_limited", wait=_wait_text(first))
-    elif status in (401, 403):
+    elif status in (401, 403) or (status == 400 and keys.answer_wants_key(first.body)):
         keyhint = " The key you sent was not accepted." if sent_secret else ""
         _fail(r, "auth", status=status, keyhint=keyhint)
     elif status == 404:

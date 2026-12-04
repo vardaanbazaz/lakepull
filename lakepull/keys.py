@@ -56,6 +56,14 @@ class Key:
     env: str = ""  # variable name the copy-paste code reads it from
 
 
+_KEY_WORDS = re.compile(r"authori[sz]ation|authori[sz]ed|api[-_ ]?key|\bkey\b|token", re.I)  # "unauthorized" also contains "authorized"
+
+
+def answer_wants_key(body: bytes) -> bool:
+    """True when the text of a 400 answer says a key, token or authorization is missing (data.gov.in: "Authorization field missing")."""
+    return bool(_KEY_WORDS.search(body[:2000].decode("utf-8", "replace")))
+
+
 def host_of(url: str) -> str:
     """The host a key belongs to: lowercase, no port, no user info. "" when the address has none."""
     return (urlsplit(url.strip()).hostname or "").lower()
@@ -120,7 +128,7 @@ def request_status(url: str, headers: dict, secret: str | None = None) -> int:
         with contextlib.closing(http.make_session(0)) as session, session.get(url, headers=headers, timeout=TIMEOUT, stream=True, allow_redirects=False) as resp:
             return resp.status_code
     except requests.RequestException as err:
-        raise LakepullError(scrub(f"the request to {host} failed ({type(err).__name__}). Check your internet connection and the address.", secret)) from None
+        raise LakepullError(scrub(f"the request failed: {http.net_words(err, host)} Check your internet connection and the address.", secret)) from None
 
 
 def locate(value: str, url: str, headers: list[tuple[str, str]] = (), send=request_status, max_attempts: int = MAX_ATTEMPTS) -> Located:
