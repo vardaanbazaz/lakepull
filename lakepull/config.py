@@ -116,3 +116,38 @@ def init() -> tuple[Path, Path, bool]:
     data_dir = load_config().data_dir
     data_dir.mkdir(parents=True, exist_ok=True)
     return path, data_dir, created
+
+
+# ---------- settings.toml: how the screens look (separate from config.toml, which is strict) ----------
+
+MODES = ("simple", "developer")
+LANGUAGES = ("python", "javascript", "curl")
+
+
+@dataclass(frozen=True)
+class Settings:
+    mode: str = "simple"
+    language: str = "python"  # the code shown first
+
+
+def settings_file() -> Path:
+    return config_dir() / "settings.toml"
+
+
+def load_settings() -> tuple[Settings, bool]:
+    """(settings, first_launch). A missing file is a first launch; an unreadable file or a wrong value falls back to the default, never an error."""
+    path = settings_file()
+    if not path.is_file():
+        return Settings(), True
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError):
+        return Settings(), False
+    mode, language = raw.get("mode"), raw.get("language")
+    return Settings(mode if mode in MODES else "simple", language if language in LANGUAGES else "python"), False
+
+
+def save_settings(settings: Settings) -> None:
+    path = settings_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'# lakepull screens\nmode = "{settings.mode}"  # simple or developer\nlanguage = "{settings.language}"  # python, javascript or curl\n', encoding="utf-8")

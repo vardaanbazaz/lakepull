@@ -388,7 +388,7 @@ def cmd_query(args) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="lakepull", description="Pull public API data into local DuckDB and Parquet.")
     p.add_argument("--version", action="version", version=f"lakepull {__version__}")
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command")
     sub.add_parser("init", help="create config file and data folder").set_defaults(func=cmd_init)
 
     pr = sub.add_parser("probe", help="check what an API URL returns (no setup needed)")
@@ -464,8 +464,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     try:
+        if args.command is None:  # plain `lakepull`: the screen on a terminal, the help text anywhere else
+            if not (sys.stdout.isatty() and sys.stdin.isatty()):
+                parser.print_help()
+                return 0
+            from lakepull.tui.app import LakepullApp  # imported here: other commands do not pay for Textual
+
+            LakepullApp(config.load_or_init()).run()
+            return 0
         return args.func(args) or 0
     except UsageError as err:
         print(f"error: {err}", file=sys.stderr)

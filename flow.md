@@ -3,7 +3,8 @@
 ## Entry points
 
 - Console script `lakepull` -> `lakepull/cli.py:main` (also `python -m lakepull.cli`).
-- No server, routes or background jobs.
+- `lakepull` with no command -> `cli.py:main` -> `tui/app.py:LakepullApp.run` when stdin and stdout are terminals; otherwise it prints the help.
+- No server, routes or background jobs (the TUI's workers are threads inside the one process).
 
 ## Order of execution
 
@@ -85,6 +86,7 @@ flowchart TD
     explore --> next_url[paginate.py:next_url]
     explore --> differs[paginate.py:differs]
     analyze_ --> analyze_fields[analyze.py:analyze_fields]
+    analyze_ --> preview_rows[analyze.py:preview_rows]
     probe --> build[snippets.py:build]
     probe --> verdict[probe.py:_verdict]
     probe --> mask[redact.py:mask_url / mask_headers]
@@ -117,13 +119,69 @@ flowchart TD
 
 `keys.py` holds `Placement`/`Key`, `host_of`, `apply` (key into headers or the address at send time), `locate` (placement search), `backend` (which keychain, and whether it answers), `get`/`store`/`remove` (environment variable, keychain; the keychain user is the host, so every saved API on a host shares one key). `redact.py:scrub` removes a known key from error text. `engine.py:set_key` (`key set`) reuses `keys.py:locate` when nothing says where the key goes.
 
+## Call graph for the TUI (`lakepull` with no command)
+
+```mermaid
+flowchart TD
+    main[cli.py:main] -->|no command, terminal| app[tui/app.py:LakepullApp]
+    main -->|no command, no terminal| help[print_help]
+    app --> init[app.py:__init__ -> config.py:load_settings]
+    app --> mount[app.py:on_mount -> refresh_view, go_home]
+    mount -->|no settings.toml| wel[app.py:show_welcome -> WelcomeScreen]
+    wel -->|Try an example| ex[app.py:try_example -> enter_workspace]
+    wel -->|any way out incl. Skip| fin[app.py:finish_welcome -> apply_settings]
+    set[s / Settings button: SettingsScreen] --> apply[app.py:apply_settings]
+    apply --> save_s[config.py:save_settings]
+    apply --> rv[app.py:refresh_view]
+    mount --> lh[app.py:load_home worker]
+    lh --> db[app.py:db: one lock around DuckDB work]
+    db --> la[engine.py:list_apis]
+    db --> hi[engine.py:home_info]
+    hi --> la
+    hi --> lp[engine.py:_last_probe -> latest_report]
+    hi --> ks[engine.py:key_state -> keys.py:get]
+    box[HomeInput: Enter / Try the example button] --> sub[app.py:on_input_submitted -> submit_home / try_example]
+    sub --> ew[app.py:enter_workspace worker]
+    ew -->|saved API| open_api[app.py:open_api worker]
+    ew -->|address| probe[app.py:probe worker]
+    sidebar[sidebar Enter: on_list_view_selected] -->|Home item| mount
+    sidebar --> open_api
+    open_api --> sr[engine.py:saved_report -> latest_report]
+    open_api --> sp[engine.py:saved_probe: the .json twin]
+    open_api --> rows[engine.py:get_rows limit 50]
+    open_api --> ks
+    refresh[r: action_refresh] --> probe
+    probe --> pv[engine.py:probe_view]
+    pv --> pr[probe.py:probe -> analyze.py:preview_rows]
+    pv --> sm[report.py:save_markdown writes .md and .json / to_markdown]
+    pv -->|saved name| keys[keys.py:get]
+    probe --> rv
+    open_api --> rv
+    rv --> ov[app.py:render_overview -> tui/simple.py: verdict, why, preview, warnings, checked, next_step]
+    rv --> code[app.py:render_code: ProbeResult.snippets in the chosen language]
+    save[Save this API button: SaveDialog] --> sn[app.py:save_named]
+    sn --> sa[engine.py:save_api with probe_fn = the probe on screen]
+    sa --> fs[app.py:finish_save worker -> open_api]
+    load[Load data now button] --> ld[app.py:load_data worker]
+    ld --> ra[engine.py:run_api quiet=True] --> la
+    back[h / Esc: action_home, action_back] --> mount
+```
+
+Views in a `ContentSwitcher`. **Home** (`#home`): logo, data folder, tagline, a summary line, "needs attention" lines, Recent, the buttons **Try the example** and **Settings**, the box (`HomeInput`, focused on open), a hint line and the example address. Under 30 rows the class `compact` hides the logo and Recent. **Workspace** (`#workspace`): a sidebar `ListView` (the `@home` item, a disabled "Saved APIs" heading, then `apis/*.toml` names) and tabs. Report pane (`#report`): a `#status` line, then either `#overview` (Simple: verdict, sentences, buttons, preview `DataTable`, warnings, "Checked ...") or `#full` (the Markdown report; Simple shows it only after **Full report**, with **Back to the simple view**). Tabs: Simple = Overview, Data, Code (Query hidden, keys 1-3); Developer = Report, Data, Query, Snippets (keys 1-4). The Code/Snippets pane shows `ProbeResult.snippets[lang]` with language buttons. At the bottom, in `#footer`: `#next` (one line: what to do next; `simple.py:next_step` in Simple) and `#bar` (where, rows, last run, key state, then `? help  q quit`, or `ctrl+q quit` while an `Input` has focus; `app.py:refresh_keys` on focus and blur).
+
+`refresh_view` is the one place that redraws the workspace from what the app holds (`result`, `report_md`, `note`, `rows`, settings): it sets the tab labels and which tabs show, the overview, the Code pane and the next line. A mode or language change calls it with no probe. `enter_workspace`, `open_api`, `probe`, `load_home`, `finish_save` and `load_data` are Textual workers: engine calls go through `asyncio.to_thread`, DuckDB ones through `app.py:db` (one lock). They show "Checking ..." (Simple) / "Probing ..." (Developer) / "Fetching ..." in `#status` while waiting, and an engine error (`LakepullError`) as its own sentence (any other exception as "Something went wrong: ..."). Windows (`ModalScreen`): `HelpScreen`, `WelcomeScreen` (3 steps), `SettingsScreen` (two `RadioSet`s), `SaveDialog` (name input; `app.py:save_named` returns a plain problem sentence or ""). While one is open `check_action` turns off every app key except Ctrl+Q.
+
+Keys: `Tab` / `Shift+Tab` move focus. Home: `Enter` open the box, `Up`/`Down` suggest saved names, `Esc` leave the box, `/` back to it. Workspace: `1`-`4` tabs (`action_tab`, how many depends on the mode), `r` probe again, `h` Home, `Esc` sidebar then Home. Everywhere: `s` settings, `?` / `F1` help, `q` quit (`action_quit_key`; Ctrl+Q always).
+
+**Settings file:** `config.py:settings_file` = `<config dir>/settings.toml` (`mode`, `language`). Missing = first launch (welcome). Written by `finish_welcome` and `apply_settings`.
+
 ## Files
 
 - `engine.py`: all command logic (no printing). `apis.py`: saved-API settings files and name rules.
 - `schema.py`: `Column`, identifier quoting, name cleaning, type guessing, DDL, value coercion. `transform.py`: flatten, hash key, rows. `load.py`: table inspection and upsert.
 - `http.py`: session with retries (used by `run`), and `classify` / `net_words`: a network error is a timeout, a dropped connection, a refused one, DNS or SSL, each with its own sentence (used by `probe`, `run` and `keys.py:request_status`).
-- `errors.py`: `LakepullError`.
+- `errors.py`: `LakepullError`. `tui/app.py`: the Textual app, Home, workspace and windows (calls `engine.py` and `config.py` settings). `tui/simple.py`: the plain-words text for Simple mode (no Textual). `engine.py:home_info` / `key_state`: the Home data; `saved_probe` / `suggest_name`: Simple mode data.
 - `probe.py`: `ProbeResult`, the request budget client, outcomes and verdict.
 - `analyze.py`: find the records array (also inside a one-item list: path `["0", "PostOffice"]`, `dig` reads a digit step as a list index), `answer_error` (status/success saying failure inside a 200 answer, shown in the verdict), measure fields. `text.py:plural`: "1 record" / "2 records". `paginate.py`: pagination hints and next-page addresses.
 - `keys.py`: where a key goes, the keychain (user = host) and the `LAKEPULL_KEY_<NAME>` / `LAKEPULL_KEY_<HOST>` fallbacks. `snippets.py`: curl / Python / JavaScript code. `redact.py`: secret masking.
-- `report.py`: terminal, Markdown and JSON renderers, report saving. `terms.py` + `terms.json`: term explanations.
+- `report.py`: terminal, Markdown and JSON renderers, report saving (`save_markdown` writes the `.md` and a `.json` twin). `terms.py` + `terms.json`: term explanations.

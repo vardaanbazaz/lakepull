@@ -289,7 +289,7 @@ def wait_with_countdown(secs: int, name: str) -> None:
         sys.stderr.flush()
 
 
-def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None = None, retried: bool = False):
+def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None = None, retried: bool = False, quiet: bool = False):
     base = {"Accept": "application/json", **{k: v for k, v in api.headers.items() if k.lower() != "user-agent"}}
     secret = key.value if key else None
     shown = lambda u: scrub(mask_url(u), secret)  # noqa: E731 - never put a key in a message
@@ -321,8 +321,8 @@ def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None 
         secs = _retry_seconds(retry_after)
         if retried or secs is None or secs > MAX_WAIT:  # a 429 is retried once, and only after a short wait
             raise LakepullError(limit_message(api.name, secs))
-        wait_with_countdown(secs, api.name)
-        return _get(session, api, url, timeout, key, retried=True)
+        time.sleep(secs) if quiet else wait_with_countdown(secs, api.name)  # quiet: the full-screen app owns the terminal, stderr text would break it
+        return _get(session, api, url, timeout, key, retried=True, quiet=quiet)
     if not 200 <= s < 300:
         raise _fail(api, f"the server answered HTTP {s} for {url} (after retries).", "Wait a few minutes and run again. If it keeps failing, check the API's status page.")
     if cut:
@@ -333,7 +333,7 @@ def _get(session, api: SavedApi, url: str, timeout: float, key: keys.Key | None 
         raise _fail(api, f"the answer from {url} is not valid JSON.", f"The API may have changed. Run `lakepull probe {url}` to see what it returns.") from err
 
 
-def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str], key: keys.Key | None = None) -> tuple[list, int]:
+def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str], key: keys.Key | None = None, quiet: bool = False) -> tuple[list, int]:
     """Follow the saved pagination for up to `pages` pages. Returns (records, pages fetched)."""
     session = http.make_session(cfg.max_retries)
     p = api.pagination
@@ -342,7 +342,7 @@ def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str], key:
     n, url = 0, api.url
     while True:
         try:
-            data, links = _get(session, api, url, cfg.timeout, key)
+            data, links = _get(session, api, url, cfg.timeout, key, quiet=quiet)
         except LakepullError as err:
             if n == 0:
                 raise
@@ -393,12 +393,12 @@ def _stored_key(api: SavedApi, notes: list[str] | None = None) -> keys.Key | Non
     return keys.Key(place, found.value, env)
 
 
-def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.probe, all_pages: bool = False) -> RunResult:
+def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.probe, all_pages: bool = False, quiet: bool = False) -> RunResult:
     notes: list[str] = []
     api = get_api(cfg, name, notes, probe_fn)
     key = _stored_key(api, notes)
     pages = MAX_ALL_PAGES if all_pages else pages if pages is not None else cfg.default_pages
-    records, n_pages = fetch_records(cfg, api, pages, notes, key)
+    records, n_pages = fetch_records(cfg, api, pages, notes, key, quiet)
     result = RunResult(name, n_pages, len(records), notes=notes)
     if not records:
         return result
@@ -808,3 +808,121 @@ def check_key(target: str) -> KeyTest:
     if status == 429:
         return KeyTest(False, status, source, "The server says too many requests (429), so the key could not be checked. Wait a few minutes and test again.", note)
     return KeyTest(False, status, source, f"The server answered {status}, so the key could not be checked.", note)
+
+
+# ---------- screens for the TUI (Phase 4) ----------
+
+
+@dataclass
+class ReportView:
+    markdown: str  # the report, as the saved Markdown report reads
+    problem: str = ""  # plain sentence shown above it (for example: a key is needed), empty when none
+    result: probe.ProbeResult | None = None
+
+
+def url_host(url: str) -> str:
+    return keys.host_of(url.strip())
+
+
+def probe_view(cfg: Config, url: str, name: str | None = None, probe_fn=probe.probe) -> ReportView:
+    """Probe an address (or a saved API, by `name`, with its saved headers and stored key) and save the report like `probe` / `save` do."""
+    headers, key = [], None
+    if name:
+        api = apis.load(name)
+        url, headers = api.url, list(api.headers.items())
+        found = keys.get(name, keys.host_of(api.url))
+        if found and api.key_placement:
+            key = keys.Key(api.key_placement, found.value, keys.env_var(name))
+    result = probe_fn(url.strip(), headers, 2, **({"key": key} if key else {}))
+    result.report_path = str(report.save_markdown(cfg.data_dir, result, subdir=name))
+    problem = ""
+    if result.outcome == "auth":
+        problem = (
+            f"This API needs a key. For now, run `lakepull key set {name}` in a terminal, then press r."
+            if name
+            else f"This API needs a key. For now, run `lakepull save <name> {url.strip()}` in a terminal: it asks for the key and finds where it goes. Entering a key here comes later."
+        )
+    return ReportView(report.to_markdown(result), problem, result)
+
+
+def saved_report(cfg: Config, name: str) -> str | None:
+    """Text of the latest saved report of an API, None when there is none."""
+    path = latest_report(cfg, name)
+    return path.read_text(encoding="utf-8") if path else None
+
+
+def saved_probe(cfg: Config, name: str) -> probe.ProbeResult | None:
+    """The newest saved probe of an API as data (the .json next to its report), None when there is none or it cannot be read (old reports have no .json)."""
+    path = latest_report(cfg, name)
+    twin = path.with_suffix(".json") if path else None
+    try:
+        return probe.ProbeResult(**json.loads(twin.read_text(encoding="utf-8"))) if twin and twin.is_file() else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def suggest_name(url: str) -> str:
+    """A valid API name from an address: its website name without www/api and the ending (api.postalpincode.in -> postalpincode)."""
+    parts = [p for p in re.split(r"[^a-z0-9]+", (urlsplit(url.strip()).hostname or "").lower()) if p]
+    parts = [p for p in parts if p not in ("www", "api")]
+    word = max(parts[:-1] or parts, key=len, default="") if parts else ""
+    word = re.sub(r"^[0-9_]+", "", word)[:40]
+    return word or "myapi"
+
+
+# ---------- Home screen (Phase 4b) ----------
+
+
+@dataclass
+class Recent:
+    name: str
+    what: str  # "ran, 120 rows" / "probed, works" / "probe failed: ..."
+    when: datetime  # timezone-aware
+
+
+@dataclass
+class HomeInfo:
+    saved: int = 0
+    rows: int = 0
+    attention: list[tuple[str, str]] = field(default_factory=list)  # (api name, plain reason)
+    recent: list[Recent] = field(default_factory=list)  # newest first, at most 5
+
+
+def key_state(name: str) -> str:
+    """"no key needed", "key stored" or "key missing" for a saved API."""
+    api = apis.load(name)
+    if api.auth.get("needed") != "yes":
+        return "no key needed"
+    return "key stored" if keys.get(name, keys.host_of(api.url)) else "key missing"
+
+
+def _last_probe(cfg: Config, name: str) -> tuple[datetime, str] | None:
+    """When the newest saved report was written and its verdict's first sentence; None when there is no report."""
+    path = latest_report(cfg, name)
+    if not path:
+        return None
+    lines = path.read_text(encoding="utf-8").splitlines()
+    verdict = next((lines[i + 2] for i, l in enumerate(lines[:-2]) if l == "## Verdict"), "")
+    return datetime.fromtimestamp(path.stat().st_mtime).astimezone(), verdict.split(". ")[0].rstrip(".")
+
+
+def home_info(cfg: Config) -> HomeInfo:
+    """What the Home screen shows. Only what lakepull already knows: a run's time is the newest row's ingested_at, a probe's is the newest saved report.
+    A failed `run` leaves no trace, so only a failed probe or a missing key is reported."""
+    info = HomeInfo()
+    events = []
+    for s in list_apis(cfg):
+        info.saved += 1
+        info.rows += s.rows or 0
+        probed = _last_probe(cfg, s.name)
+        failed = probed and not probed[1].startswith(("Works", "Reached it"))
+        if key_state(s.name) == "key missing":
+            info.attention.append((s.name, "key missing"))
+        elif failed:
+            info.attention.append((s.name, f"last probe failed: {probed[1]}"))
+        ran = (s.last_run.astimezone(), f"ran, {plural(s.rows, 'row')}") if s.last_run else None
+        probe_event = (probed[0], f"probe failed: {probed[1]}" if failed else "probed, works") if probed else None
+        if latest := max(filter(None, [ran, probe_event]), key=lambda e: e[0], default=None):
+            events.append(Recent(s.name, latest[1], latest[0]))
+    info.recent = sorted(events, key=lambda e: e.when, reverse=True)[:5]
+    return info

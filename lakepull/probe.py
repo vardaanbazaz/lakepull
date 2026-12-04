@@ -114,6 +114,7 @@ class ProbeResult:
     records: dict = field(default_factory=dict)  # kind, path, count, sampled, pages_sampled
     fields: list = field(default_factory=list)
     fields_truncated: bool = False
+    preview: list = field(default_factory=list)  # the first records, top-level values as plain text (secrets masked)
     retried: bool = False  # the first request timed out and was sent once more
     pagination: dict = field(default_factory=lambda: _no_pagination("Not checked."))
     rate_limit: dict = field(default_factory=dict)  # headers, summary
@@ -580,3 +581,4 @@ def _analyze(r: ProbeResult, client: _Client, url: str, first: _Page, pages: int
     r.records.update(sampled=len(sample), pages_sampled=min(len(batches), pages))
     if kind in ("list", "object"):
         r.fields, r.fields_truncated = analyze.analyze_fields(sample)
+        r.preview = analyze.preview_rows(records)

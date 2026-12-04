@@ -122,11 +122,12 @@ def to_markdown(r: ProbeResult) -> str:
 
 
 def save_markdown(data_dir: Path, r: ProbeResult, subdir: str | None = None) -> Path:
-    """Write the Markdown report to <data_dir>/reports/[subdir/] and return its path."""
+    """Write the Markdown report (and a .json twin of the same probe) to <data_dir>/reports/[subdir/]; return the Markdown path."""
     parts = urlsplit(r.url)
     slug = re.sub(r"[^A-Za-z0-9]+", "-", f"{parts.hostname or 'url'}{parts.path}").strip("-")[:60] or "probe"
     folder = data_dir / "reports" / subdir if subdir else data_dir / "reports"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{slug}_{datetime.now().strftime('%Y%m%d-%H%M%S-%f')[:-3]}.md"
     path.write_text(to_markdown(r), encoding="utf-8")
+    path.with_suffix(".json").write_text(to_json(r), encoding="utf-8")  # the beginner screens read this back (engine.py:saved_probe)
     return path

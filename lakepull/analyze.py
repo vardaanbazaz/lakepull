@@ -3,7 +3,7 @@
 import json
 from collections import Counter
 
-from lakepull.redact import MASK, looks_secret_field, mask_url
+from lakepull.redact import MASK, looks_secret_field, looks_secret_value, mask_url
 from lakepull.text import plural
 
 # Names that usually hold the records, used to recognise an empty list.
@@ -200,3 +200,32 @@ def analyze_fields(records: list[dict]) -> tuple[list[dict], bool]:
             }
         )
     return fields, len(types) >= MAX_FIELDS
+
+
+PREVIEW_ROWS = 5
+PREVIEW_TEXT = 200  # characters kept per value; the screen cuts shorter
+
+
+def _shown(name: str, v) -> str:
+    """One value as plain text for a preview: no quotes, nothing secret, nothing nested."""
+    if v is None:
+        return ""
+    if looks_secret_field(name):
+        return MASK
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, dict):
+        return "…"
+    if isinstance(v, list):
+        return plural(len(v), "item") if v else ""
+    text = str(v).replace("\n", " ")
+    if text.startswith(("http://", "https://")):
+        text = mask_url(text)
+    elif looks_secret_value(text):
+        text = MASK
+    return text if len(text) <= PREVIEW_TEXT else text[: PREVIEW_TEXT - 1] + "…"
+
+
+def preview_rows(records: list) -> list[dict]:
+    """The first records as plain top-level text values (what a beginner's preview table shows)."""
+    return [{k: _shown(k, v) for k, v in rec.items()} for rec in records[:PREVIEW_ROWS] if isinstance(rec, dict)]
