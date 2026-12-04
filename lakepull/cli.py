@@ -253,7 +253,7 @@ def cmd_data(args) -> None:
     cfg = config.load_or_init()
     out = engine.get_rows(cfg, args.name, args.limit, args.all_columns)
     print(format_table(out.columns, out.rows))
-    print(f"\n{args.name}: showing {len(out.rows)} of {plural(out.total, "row")}")
+    print(f"\n{args.name}: showing {len(out.rows)} of {plural(out.total, 'row')}")
     if out.hidden:
         print(f"(hidden column: {', '.join(out.hidden)}. It is lakepull's own fingerprint of each record. Add --all-columns to show it.)")
 
@@ -279,7 +279,7 @@ def cmd_remove(args) -> None:
     if fp.table_rows is not None or fp.parquet_dir or fp.report_dir:
         parts = []
         if fp.table_rows is not None:
-            parts.append(f"table {args.name!r} ({plural(fp.table_rows, "row")})")
+            parts.append(f"table {args.name!r} ({plural(fp.table_rows, 'row')})")
         if fp.parquet_dir:
             parts.append(f"{plural(fp.parquet_files, 'Parquet file')} in {fp.parquet_dir}")
         if fp.report_dir:
@@ -465,7 +465,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    if extra:  # Python 3.11 argparse matches `export` 's optional path before a later --csv, leaving the path here
+        if args.command == "export" and args.path is None and len(extra) == 1:
+            args.path = extra[0]
+        else:
+            parser.error(f"unrecognized arguments: {' '.join(extra)}")
     try:
         if args.command is None:  # plain `lakepull`: the screen on a terminal, the help text anywhere else
             if not (sys.stdout.isatty() and sys.stdin.isatty()):

@@ -429,7 +429,7 @@ def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.pro
         result.dropped_no_key, result.not_objects = t.dropped_no_key, t.not_objects
         result.duplicates, result.widened, result.made_double = t.duplicates, t.widened, t.made_double
         if not t.rows:
-            raise _fail(api, f"none of the {plural(len(records), "fetched record")} had a usable {result.key!r} value, so nothing was written.", f"The API may have changed. Run `lakepull probe {api.url}` and save it again.")
+            raise _fail(api, f"none of the {plural(len(records), 'fetched record')} had a usable {result.key!r} value, so nothing was written.", f"The API may have changed. Run `lakepull probe {api.url}` and save it again.")
         loaded = load.upsert(cfg.db_path, cfg.lake_dir, name, name, t.columns, t.rows)
     except duckdb.Error as err:
         raise _fail(api, f"could not write to the database ({err}).", "If another lakepull command is running, wait for it to finish and run again.") from err
