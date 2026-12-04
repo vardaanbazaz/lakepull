@@ -10,12 +10,12 @@ from lakepull.transform import transform
 from conftest import paged
 
 
-@pytest.mark.parametrize("name", ["id", "ID", "user_id", "pollutant_id", "uid", "Pincode", "pin", "zip_code", "phone", "Mobile_no", "contact", "account_no", "aadhaar", "ifsc", "state_code", "valid"])
+@pytest.mark.parametrize("name", ["id", "ID", "Id", "user_id", "station_id", "stationId", "stationID", "station-id", "station id", "pollutant_id", "uid", "Pincode", "pin_code", "pinCode", "pin", "zip_code", "phone", "Mobile_no", "mobile", "contact", "account_no", "aadhaar", "ifsc", "state_code", "id2"])
 def test_identifier_names(name):
     assert looks_like_id(name) and infer_type(["560001", "560002"], name=name) == "VARCHAR"
 
 
-@pytest.mark.parametrize("name", ["avg_value", "latitude", "count", "price", ""])
+@pytest.mark.parametrize("name", ["avg_value", "latitude", "count", "price", "", "paid", "valid", "shipping", "mapping", "barcode_scan", "barcode", "userid", "decoder", "Pinterest"])
 def test_other_names_still_become_numbers(name):
     assert not looks_like_id(name) and infer_type(["560001", "560002"], name=name) == "BIGINT"
 
@@ -96,3 +96,36 @@ def test_replace_dates_on_an_existing_table_keeps_it(cfg_ready, site):
     assert apis.load("d").dates == "day-first"
     r = engine.run_api(cfg_ready, "d")  # the table keeps its text type: its types win
     assert load.inspect(cfg_ready.db_path, "d").columns["d"] == "VARCHAR" and r.updated == 2
+
+
+# ---------- save --replace on an existing table ----------
+
+
+def test_replace_dates_on_an_existing_table_says_so_and_gives_the_commands(cfg_ready, site, capsys):
+    site.route = paged(AMB, per_page=5)
+    cli.main(["save", "d", site.url(), "--match", "id"])
+    cli.main(["run", "d"])
+    capsys.readouterr()
+    assert cli.main(["save", "d", site.url(), "--replace", "--match", "id", "--dates", "day-first"]) == 0
+    out = capsys.readouterr().out
+    assert "Note: --dates day-first is saved, but the table 'd' already exists and its columns keep the types they have" in out
+    assert "    lakepull remove d\n" in out and f"    lakepull save d {site.url()} --match id --dates day-first\n" in out and "    lakepull run d" in out
+    assert out.index("Note:") < out.index("Next: lakepull run d")
+
+
+def test_no_note_when_dates_did_not_change_or_there_is_no_table(cfg_ready, site, capsys):
+    site.route = paged(AMB, per_page=5)
+    cli.main(["save", "d", site.url(), "--dates", "day-first"])
+    assert "Note:" not in capsys.readouterr().out  # first save
+    assert "Note:" not in (cli.main(["save", "d", site.url(), "--replace", "--dates", "month-first"]), capsys.readouterr().out)[1]  # no table yet
+    cli.main(["run", "d"])
+    capsys.readouterr()
+    cli.main(["save", "d", site.url(), "--replace", "--dates", "month-first"])
+    assert "Note:" not in capsys.readouterr().out  # same setting as before
+    cli.main(["save", "d", site.url(), "--replace"])
+    assert "--dates (not set) is saved" in capsys.readouterr().out
+
+
+def test_rebuild_command_keeps_key_in_headers_and_quotes():
+    api = apis.SavedApi("a", "https://x.test/r?format=json&limit=10", "", headers={"X-Team": "red blue"}, auth={"key_in": "query:api-key"}, match=["s", "p"], dates="day-first")
+    assert engine._rebuild_command(api) == "lakepull save a 'https://x.test/r?format=json&limit=10' --header 'X-Team: red blue' --key-in query:api-key --match s,p --dates day-first"

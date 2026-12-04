@@ -173,6 +173,8 @@ def cmd_save(args) -> None:
     print(f"  report:       {res.report_path}")
     if res.removed_secrets and not res.stored:
         print(f"  not saved:    {', '.join(res.removed_secrets)} (secrets are never written to the settings file; add the key with `lakepull key set {api.name}`)")
+    for note in res.notes:
+        print(f"\nNote: {note}")
     print(f"\nNext: lakepull run {api.name}")
 
 

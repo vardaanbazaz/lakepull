@@ -6,6 +6,7 @@ Every error is a `LakepullError` that names the API and says what to do next.
 import json
 import math
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -53,6 +54,7 @@ class SaveResult:
     report_path: Path
     removed_secrets: list[str]  # names of secret parameters/headers that were NOT saved
     stored: keys.Stored | None = None  # where the key went, when one was given
+    notes: list[str] = field(default_factory=list)  # things the user must know (a --replace change that cannot reach existing columns)
 
 
 def _sql_type(probe_type: str) -> str:
@@ -107,6 +109,7 @@ def _check_match(name: str, match: list[str], fields: list[dict]) -> list[str]:
 
 def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False, key: keys.Key | None = None, match: list[str] | None = None, dates: str = "") -> SaveResult:
     check_name(name)
+    old_dates = apis.load(name).dates if replace and apis.exists(name) else ""
     if apis.exists(name) and not replace:
         raise LakepullError(
             f"API {name!r} is already saved ({apis.api_file(name)}). "
@@ -147,9 +150,35 @@ def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = 
     )
     if key:
         api.auth.update(needed="yes", key_in=key.placement.text, key_prefix=key.placement.prefix)
+    notes = _replace_notes(cfg, api, old_dates) if replace else []
     path = apis.write(api)
     report_path = report.save_markdown(cfg.data_dir, result, subdir=name)
-    return SaveResult(api, result, path, report_path, [*secret_headers, *secret_params], keys.store(keys.host_of(clean_url), key.value) if key else None)
+    return SaveResult(api, result, path, report_path, [*secret_headers, *secret_params], keys.store(keys.host_of(clean_url), key.value) if key else None, notes)
+
+
+def _rebuild_command(api: SavedApi) -> str:
+    parts = [f"lakepull save {api.name} {shlex.quote(api.url)}"]
+    parts += [f"--header {shlex.quote(f'{k}: {v}')}" for k, v in api.headers.items()]
+    if api.auth.get("key_in"):
+        parts.append(f"--key-in {api.auth['key_in']}")
+    if api.match:
+        parts.append(f"--match {','.join(api.match)}")
+    if api.dates:
+        parts.append(f"--dates {api.dates}")
+    return " ".join(parts)
+
+
+def _replace_notes(cfg: Config, api: SavedApi, old_dates: str) -> list[str]:
+    """After `save --replace`: what the new settings cannot change in a table that already exists."""
+    if api.dates == old_dates or load.inspect(cfg.db_path, api.name) is None:
+        return []
+    new = api.dates or "(not set)"
+    return [
+        f"--dates {new} is saved, but the table {api.name!r} already exists and its columns keep the types they have: a date column already stored as text stays text, "
+        f"and a column that is part of the key cannot change type at all. Only columns the table does not have yet are read with the new setting. "
+        f"To rebuild the table with the new setting, delete it and load it again (this deletes the table's data, its Parquet files and its reports; `remove` asks first):\n"
+        f"    lakepull remove {api.name}\n    {_rebuild_command(api)}\n    lakepull run {api.name}"
+    ]
 
 
 def _match_conflict(name: str, info: load.TableInfo, match: list[str]) -> LakepullError:

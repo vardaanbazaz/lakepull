@@ -48,14 +48,14 @@ _DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)\.[0-9]+")
 # DD-MM-YYYY or DD/MM/YYYY, optional HH:MM or HH:MM:SS. Day first only: lakepull never guesses month first.
 _DATE = re.compile(r"(\d{1,2})([-/])(\d{1,2})\2(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?")
 TIME_TYPE = "TIMESTAMP"
-# A column whose name is one of these (or ends in "id", or contains one of ID_WORDS) holds codes: digit-only text stays text.
-ID_WORDS = ("code", "pin", "pincode", "zip", "phone", "mobile", "contact", "account", "aadhaar", "ifsc", "uid")
+# A column with one of these as a whole part of its name (split on _ - space and camelCase) holds codes: digit-only text stays text.
+ID_WORDS = frozenset({"id", "code", "pin", "pincode", "zip", "phone", "mobile", "contact", "account", "aadhaar", "ifsc", "uid"})
+_NAME_PART = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 DATE_ORDERS = ("day-first", "month-first")
 
 
 def looks_like_id(name: str) -> bool:
-    low = name.lower()
-    return low.endswith("id") or any(w in low for w in ID_WORDS)  # "id" and "_id" are covered by endswith("id")
+    return any(p.lower() in ID_WORDS for p in _NAME_PART.findall(name))  # stationId, station_id, pin_code; not paid, valid, shipping
 
 
 def is_missing(value: Any) -> bool:
