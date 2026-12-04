@@ -14,10 +14,10 @@
 | --- | --- | --- |
 | `init` | `cli.py:cmd_init` | `config.py:init` writes config (if absent) and creates the data folder |
 | `probe <url> [--header H]... [--pages 1-5] [--json]` | `cli.py:cmd_probe` | see "Call graph for `probe`" |
-| `save <name> <url> [--header H]... [--pages]` | `cli.py:cmd_save` | `engine.py:save_api` |
+| `save <name> <url> [--header H]... [--pages] [--replace]` | `cli.py:cmd_save` | `engine.py:save_api` |
 | `list` | `cli.py:cmd_list` | `engine.py:list_apis`, `engine.py:unsaved_builtins` |
 | `show <name>` | `cli.py:cmd_show` | `engine.py:show_api` |
-| `run <name> [--pages N]` | `cli.py:cmd_run` | `engine.py:run_api` |
+| `run <name> [--pages N \| --all]` | `cli.py:cmd_run` | `engine.py:run_api` |
 | `data <name> [--limit N]` | `cli.py:cmd_data` | `engine.py:get_rows` |
 | `query "<SQL>"` | `cli.py:cmd_query` | `engine.py:run_query` |
 | `export <name> --csv\|--json\|--parquet [path]` | `cli.py:cmd_export` | `engine.py:export_api` |
@@ -44,6 +44,7 @@ flowchart TD
     get_api --> loadapi[apis.py:load]
     run_api --> fetch[engine.py:fetch_records]
     fetch --> get[engine.py:_get]
+    get --> read_capped[probe.py:read_capped]
     fetch --> next_url[paginate.py:next_url]
     fetch --> differs[paginate.py:differs]
     run_api --> inspect[load.py:inspect]
@@ -51,14 +52,16 @@ flowchart TD
     transform --> flatten[transform.py:flatten]
     transform --> coerce[schema.py:coerce]
     run_api --> upsert[load.py:upsert]
+    run_api --> update_fields[engine.py:_update_fields]
+    update_fields --> write[apis.py:write]
     upsert --> build_ddl[schema.py:build_ddl]
 ```
 
-`engine.py:run_api` order: `get_api` (a built-in API with no settings file is saved first by `save_api`) -> refuse if the settings list secret names -> `fetch_records` (follow the saved paging for up to `--pages`; page 1 failing raises, a later failure keeps what was fetched; stops on an empty page, a page with nothing new, or no next address) -> `load.py:inspect` (the table's columns and key, if it exists; they win) -> `transform.py:transform` (flatten, pick key or hash, coerce, de-duplicate) -> `load.py:upsert`.
+`engine.py:run_api` order: `get_api` (a built-in API with no settings file is saved first by `save_api`) -> refuse if the settings list secret names -> `fetch_records` (follow the saved paging for up to `--pages`; page 1 failing raises, a later failure keeps what was fetched; stops on an empty page, a page with nothing new, or no next address) -> `load.py:inspect` (the table's columns and key, if it exists; they win) -> `transform.py:transform` (flatten, pick key or hash, coerce, de-duplicate) -> `load.py:upsert` (columns whose type became VARCHAR are altered first) -> `_update_fields` (new fields and columns changed to text go into the saved TOML). `--all` raises the page limit to a 10,000-page safety stop.
 
 Inside `load.py:upsert`: create table if missing -> `ALTER TABLE ADD COLUMN` for new columns -> temp `_stage` table -> insert rows -> count keys already present (updated) -> BEGIN -> `INSERT ... ON CONFLICT DO UPDATE` -> `COPY _stage TO` Parquet -> COMMIT (ROLLBACK and delete the file on error).
 
-Other engine functions: `list_apis` (settings files + `count(*)`, `max(ingested_at)` per table), `run_query` (`_tables_used` then read-only execute), `export_api` (`COPY (SELECT *) TO`), `footprint` / `remove_api`. `apis.py` reads and writes `<config dir>/apis/<name>.toml`.
+Other engine functions: `list_apis` (settings files + `count(*)`, `max(ingested_at)` per table), `run_query` (`_tables_used` then read-only execute), `export_api` (`COPY (SELECT * ... ORDER BY ingested_at, key) TO`; `get_rows` uses the same order), `footprint` / `remove_api`. `apis.py` reads and writes `<config dir>/apis/<name>.toml`.
 
 ## Call graph for `probe`
 

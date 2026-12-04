@@ -39,7 +39,7 @@ def test_save_records_what_the_probe_found(cfg_ready, site):
 
 def test_save_twice_is_refused_and_keeps_the_first(cfg_ready, site):
     saved(cfg_ready, site, [item(1)])
-    with pytest.raises(LakepullError, match=r"'things' is already saved.*lakepull remove things"):
+    with pytest.raises(LakepullError, match=r"'things' is already saved.*--replace"):
         engine.save_api(cfg_ready, "things", site.url("/other"))
     assert apis.load("things").url.endswith("/items")
 
@@ -105,12 +105,53 @@ def test_new_fields_add_columns_and_old_values_survive(cfg_ready, site):
     assert table(cfg_ready, "SELECT name, colour FROM things WHERE id = 3") == [("C2", "blue")]
 
 
-def test_values_that_do_not_fit_are_reported_not_silent(cfg_ready, site):
+def test_value_that_does_not_fit_changes_the_column_to_text_without_losing_anything(cfg_ready, site):
     saved(cfg_ready, site, [item(1, n=5)], per_page=5)
     engine.run_api(cfg_ready, "things", pages=1)
     site.route = paged([item(2, n="many")], per_page=5)
     r = engine.run_api(cfg_ready, "things", pages=1)
-    assert r.bad_values == {"n": 1}
+    assert r.widened == {"n": ("BIGINT", "'many'")}
+    assert table(cfg_ready, "SELECT id, n, typeof(n) FROM things ORDER BY id") == [(1, "5", "VARCHAR"), (2, "many", "VARCHAR")]
+    assert {f["name"]: f["type"] for f in apis.load("things").fields}["n"] == "VARCHAR"
+    r = engine.run_api(cfg_ready, "things", pages=1)  # now text: nothing more to change
+    assert r.widened == {}
+
+
+def test_key_value_that_does_not_fit_stops_the_run_and_writes_nothing(cfg_ready, site):
+    saved(cfg_ready, site, [item(1)], per_page=5)
+    engine.run_api(cfg_ready, "things", pages=1)
+    site.route = paged([item(2), {**item(3), "id": "abc"}], per_page=5)
+    with pytest.raises(LakepullError, match=r"API 'things': the key column 'id' is BIGINT.*Nothing was written.*--replace"):
+        engine.run_api(cfg_ready, "things", pages=1)
+    assert table(cfg_ready, "SELECT count(*) FROM things") == [(1,)]
+
+
+def test_run_adds_new_fields_to_the_saved_field_list(cfg_ready, site):
+    saved(cfg_ready, site, [item(1)], per_page=5)
+    site.route = paged([item(1, colour="red")], per_page=5)
+    r = engine.run_api(cfg_ready, "things", pages=1)
+    assert r.new_fields == ["colour"]
+    assert "colour" in [f["name"] for f in apis.load("things").fields]
+    assert engine.run_api(cfg_ready, "things", pages=1).new_fields == []
+
+
+def test_all_flag_fetches_every_page_pages_limits(cfg_ready, site):
+    saved(cfg_ready, site, [item(i) for i in range(1, 8)])
+    assert engine.run_api(cfg_ready, "things", pages=2).fetched == 4
+    r = engine.run_api(cfg_ready, "things", all_pages=True)
+    assert (r.fetched, r.pages) == (7, 4)  # three full pages, a short one, then an empty page ends it
+
+
+def test_default_is_five_pages(cfg_ready, site):
+    saved(cfg_ready, site, [item(i) for i in range(1, 30)], per_page=2)
+    assert engine.run_api(cfg_ready, "things").pages == 5
+
+
+def test_big_answer_is_refused_with_a_next_step(cfg_ready, site, monkeypatch):
+    saved(cfg_ready, site, [item(1)], per_page=5)
+    monkeypatch.setattr(engine.probe, "MAX_BYTES", 50)
+    with pytest.raises(LakepullError, match=r"API 'things': the answer from .* larger than .*MB.*--replace"):
+        engine.run_api(cfg_ready, "things", pages=1)
 
 
 def test_records_without_the_key_are_reported(cfg_ready, site):
@@ -272,7 +313,7 @@ def test_breweries_is_saved_on_first_use_and_old_table_keeps_working(cfg_ready, 
 
     r = engine.run_api(cfg_ready, "breweries", pages=1)
     assert apis.exists("breweries") and any("built-in example" in n for n in r.notes)
-    assert (r.key, r.new, r.updated, r.added_columns, r.bad_values) == ("id", 1, 1, [], {})
+    assert (r.key, r.new, r.updated, r.added_columns, r.widened) == ("id", 1, 1, [], {})
     assert table(cfg_ready, "SELECT id, name, longitude FROM breweries ORDER BY id") == [("b1", "Brew 1", 1.5), ("b2", "Brew 2", 1.5)]
     assert engine.unsaved_builtins() == []
     assert engine.get_rows(cfg_ready, "breweries", 1).total == 2
@@ -292,3 +333,33 @@ def test_breweries_table_is_readable_without_network_or_settings(cfg_ready, monk
 def test_breweries_does_not_exist_for_other_names(cfg_ready):
     with pytest.raises(LakepullError, match="no saved API named 'beers'"):
         engine.run_api(cfg_ready, "beers")
+
+
+def test_data_and_export_are_ordered_by_load_time_then_key(cfg_ready, site, tmp_path):
+    saved(cfg_ready, site, [item(3), item(1)], per_page=5)
+    engine.run_api(cfg_ready, "things", pages=1)
+    site.route = paged([item(9), item(2)], per_page=5)
+    engine.run_api(cfg_ready, "things", pages=1)
+    assert [r[0] for r in engine.get_rows(cfg_ready, "things", 10).rows] == [1, 3, 2, 9]
+    assert [r[0] for r in engine.get_rows(cfg_ready, "things", 2).rows] == [1, 3]
+    target = tmp_path / "o.json"
+    engine.export_api(cfg_ready, "things", "json", target)
+    assert [d["id"] for d in json.loads(target.read_text())] == [1, 3, 2, 9]
+
+
+def test_replace_reprobes_overwrites_settings_and_keeps_the_table(cfg_ready, site):
+    saved(cfg_ready, site, [item(1)], per_page=5)
+    engine.run_api(cfg_ready, "things", pages=1)
+    site.route = paged([{"id": 1, "name": "x", "extra": True}], per_page=5)
+    res = engine.save_api(cfg_ready, "things", site.url("/items2"), replace=True)
+    api = apis.load("things")
+    assert api.url.endswith("/items2") and "extra" in [f["name"] for f in api.fields] and res.report_path.is_file()
+    assert table(cfg_ready, "SELECT count(*) FROM things") == [(1,)]
+
+
+def test_replace_with_a_failing_probe_keeps_the_old_settings(cfg_ready, site):
+    saved(cfg_ready, site, [item(1)], per_page=5)
+    site.route = lambda req: Resp({}, status=404)
+    with pytest.raises(engine.NotSaved):
+        engine.save_api(cfg_ready, "things", site.url("/gone"), replace=True)
+    assert apis.load("things").url.endswith("/items")

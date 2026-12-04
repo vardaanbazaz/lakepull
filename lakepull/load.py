@@ -78,12 +78,15 @@ def upsert(
     con = duckdb.connect(str(db_path))
     try:
         con.execute(schema.build_ddl(table, [*columns, INGESTED_AT]))
-        have = {r[0] for r in con.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'main' AND table_name = ?", [table]
-        ).fetchall()}
+        have = dict(con.execute(
+            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'main' AND table_name = ?", [table]
+        ).fetchall())
         for c in columns:
             if c.name not in have:
                 con.execute(f"ALTER TABLE {tbl} ADD COLUMN {schema.ident(c.name)} {c.sql_type}")
+            elif schema.kind(have[c.name]) != "text" and schema.kind(c.sql_type) == "text":
+                # existing values become their text form
+                con.execute(f"ALTER TABLE {tbl} ALTER COLUMN {schema.ident(c.name)} SET DATA TYPE VARCHAR")
         con.execute(f"CREATE OR REPLACE TEMP TABLE _stage AS SELECT * FROM {tbl} LIMIT 0")
         # shortcut: row-by-row insert into staging; switch to Arrow/DataFrame past ~1e5 rows.
         con.executemany(

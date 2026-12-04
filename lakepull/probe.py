@@ -219,7 +219,7 @@ def _classify(err: Exception) -> str:
     return "connection"
 
 
-def _read(resp) -> tuple[bytes, bool]:
+def read_capped(resp) -> tuple[bytes, bool]:
     buf = bytearray()
     for chunk in resp.iter_content(65536):
         buf += chunk
@@ -250,7 +250,7 @@ class _Client:
             try:
                 # shortcut: timeout applies per read, not to the whole download; fine for a 5 MB cap
                 with self.session.get(url, headers=headers, timeout=self.timeout, stream=True, allow_redirects=False) as resp:
-                    body, cut = _read(resp)
+                    body, cut = read_capped(resp)
                     page = _Page(
                         url, resp.status_code, resp.reason or HTTPStatus(resp.status_code).phrase,
                         resp.headers, resp.links, body, cut, round((time.perf_counter() - start) * 1000),

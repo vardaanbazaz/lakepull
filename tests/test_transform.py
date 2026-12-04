@@ -1,4 +1,7 @@
+import pytest
+
 from lakepull import schema
+from lakepull.errors import LakepullError
 from lakepull.transform import flatten, record_hash, transform
 
 
@@ -30,10 +33,16 @@ def test_types_inferred_from_values_and_existing_table_types_win():
     assert t.rows == [("a", 7.0)]
 
 
-def test_bad_values_become_null_and_are_counted():
+def test_value_that_does_not_fit_turns_the_column_to_text_and_keeps_every_value():
     t = transform([{"id": 1, "n": 1}, {"id": 2, "n": "oops"}, {"id": 3, "n": 2.5}], "id", {"id": "BIGINT", "n": "BIGINT"})
-    assert [r[1] for r in t.rows] == [1, None, None]
-    assert t.bad_values == {"n": 2}
+    assert [r[1] for r in t.rows] == ["1", "oops", "2.5"]
+    assert t.widened == {"n": ("BIGINT", "'oops'")}
+    assert [c.sql_type for c in t.columns] == ["BIGINT", "VARCHAR"]
+
+
+def test_key_column_that_cannot_hold_a_value_is_an_error_not_a_loss():
+    with pytest.raises(LakepullError, match="key column 'id' is BIGINT"):
+        transform([{"id": 1}, {"id": "x"}], "id", {"id": "BIGINT"})
 
 
 def test_rows_without_key_dropped_and_counted_duplicates_last_wins():

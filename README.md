@@ -43,22 +43,23 @@ Every table, report and query belongs to a named API you saved.
 lakepull save cats https://catfact.ninja/facts     # probe it, show the verdict, save the settings
 lakepull list                                      # saved APIs: URL, last run, row count
 lakepull show cats                                 # the saved settings and the path of the latest report
-lakepull run cats --pages 2                        # pull into the DuckDB table "cats" + a Parquet snapshot
-lakepull data cats --limit 5                       # first rows of that table
+lakepull run cats --pages 2                        # pull into the DuckDB table "cats" + a Parquet snapshot (default 5 pages)
+lakepull run cats --all                            # every page until the API runs out (warns: can be many requests)
+lakepull data cats --limit 5                       # first rows of that table, oldest load first, then by key
 lakepull query "SELECT count(*) FROM cats"         # read-only SQL; the output starts with the tables it used
-lakepull export cats --csv                         # or --json / --parquet; optional file or folder after it
+lakepull export cats --csv                         # or --json / --parquet; same order; optional file or folder after it
 lakepull remove cats                               # deletes the settings; asks before deleting data
 ```
 
-`save` takes the same `--header` and `--pages` options as `probe`. Names are lowercase letters, digits and underscores, starting with a letter (at most 40 characters); the name is also the table name.
+`save` takes the same `--header` and `--pages` options as `probe`. `save <name> <url> --replace` probes again and overwrites the saved settings (the table and its data are kept); without `--replace`, saving an existing name is refused. Names are lowercase letters, digits and underscores, starting with a letter (at most 40 characters); the name is also the table name.
 
 - **Settings file:** `<config folder>/apis/<name>.toml` (Linux: `~/.config/lakepull/apis/`): address, non-secret headers, where the records are, how paging works, the detected fields and types, and the primary key. Secrets are never written: secret headers and `?api_key=`-style parameters are left out (only their names are kept), so an API that needs a key cannot be run until key support arrives (Phase 3b).
-- **Rows:** `run` updates rows that match on the primary key (an `id`, `_id`, `uuid` or `guid` field that was never empty in the probe). Without one it matches on a hash of the whole record, so identical records are stored once and a changed record is added as a new row.
-- **Fields:** a nested object becomes columns one level deep (`address.city` is `address_city`); anything deeper, and lists, are stored as JSON text. If a later run finds new fields, columns are added and `run` says so. Old values are never overwritten with NULL because a field is missing. A value that does not fit its column's type is stored as NULL and counted in a warning.
+- **Rows:** `run` updates rows that match on the primary key (an `id`, `_id`, `uuid` or `guid` field that was never empty in the probe). Without one (`show` says so in plain words) records are matched by their full content: identical records are stored once, and a changed record becomes a new row while the old row stays.
+- **Fields:** a nested object becomes columns one level deep (`address.city` is `address_city`); anything deeper, and lists, are stored as JSON text. If a later run finds new fields, columns are added, the saved field list is updated, and `run` says so. Old values are never overwritten with NULL because a field is missing. If a value does not fit its column's type, the column is changed to text (existing values kept as text) and `run` prints `column X changed to text because of value Y`. A key column cannot be changed: that run stops and writes nothing.
 - **Example:** `breweries` (OpenBreweryDB) is saved the first time you use it, by the same logic as `save`. Data already in a `breweries` table keeps working.
 - `export` never overwrites a file you name. Without a path it writes `<data folder>/exports/<name>.<format>`, replacing an earlier export.
 
-`run`, `query`, `probe` and the commands above create the config and the data folder on first use, so `init` is optional. `run` fetches `default_pages` pages (from the config) when `--pages` is not given. `query` opens the database read-only.
+`run`, `query`, `probe` and the commands above create the config and the data folder on first use, so `init` is optional. `run` fetches 5 pages (`default_pages` in the config) unless you give `--pages N` or `--all`, and stops with an error if one answer is over 5 MB. `query` opens the database read-only.
 
 ## Where files live
 

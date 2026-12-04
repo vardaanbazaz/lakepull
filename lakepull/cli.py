@@ -55,15 +55,17 @@ def _paging(p: dict) -> str:
 
 
 def _key_text(api) -> str:
-    return api.primary_key or "none found: rows are de-duplicated on a hash of the whole record"
+    if api.primary_key:
+        return f"{api.primary_key} (a record with the same {api.primary_key} updates its row)"
+    return "none found. Records are matched by their full content, so a changed record becomes a new row (the old row stays)"
 
 
 def cmd_save(args) -> None:
     cfg = config.load_or_init()
-    res = engine.save_api(cfg, args.name, args.url, probe.parse_headers(args.header), args.pages)
+    res = engine.save_api(cfg, args.name, args.url, probe.parse_headers(args.header), args.pages, replace=args.replace)
     api = res.api
     print(f"Verdict: {res.probe.verdict}\n")
-    print(f"Saved API {api.name!r} to {res.path}")
+    print(f"{'Replaced settings of' if args.replace else 'Saved'} API {api.name!r} to {res.path}")
     print(f"  url:          {api.url}")
     print(f"  records at:   {'.'.join(api.records_path) or '(top level of the answer)'}")
     print(f"  paging:       {_paging(api.pagination)}")
@@ -111,7 +113,9 @@ def cmd_show(args) -> None:
 
 def cmd_run(args) -> None:
     cfg = config.load_or_init()
-    res = engine.run_api(cfg, args.name, args.pages)
+    if args.all:
+        _warn("--all fetches every page the API offers until it runs out. That can be many requests and a lot of data, and may hit the API's rate limit. Press Ctrl-C to stop.")
+    res = engine.run_api(cfg, args.name, args.pages, all_pages=args.all)
     for note in res.notes:
         print(note)
     if res.fetched:
@@ -126,9 +130,10 @@ def cmd_run(args) -> None:
         _warn(f"{res.name}: {res.not_objects} item(s) were not objects and were skipped.")
     if res.duplicates:
         _warn(f"{res.name}: {res.duplicates} record(s) repeated a {res.key!r} already in this batch; the last one was kept.")
-    if res.bad_values:
-        detail = ", ".join(f"{c} ({n})" for c, n in res.bad_values.items())
-        _warn(f"{res.name}: values that did not fit their column's type were stored as NULL: {detail}.")
+    for col, (old, value) in res.widened.items():
+        print(f"column {col} changed to text because of value {value} (it was {old}; existing values kept as text)")
+    if res.new_fields:
+        print(f"Saved field list of {res.name!r} updated, new field(s): {', '.join(res.new_fields)}")
 
 
 def cmd_data(args) -> None:
@@ -213,6 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("url")
     sv.add_argument("--header", action="append", default=[], metavar='"Name: value"', help="send a header while probing; secrets are never saved")
     sv.add_argument("--pages", type=_pages_1_to_5, default=2, help="pages to sample, 1-5 (default 2)")
+    sv.add_argument("--replace", action="store_true", help="probe again and overwrite the saved settings (the table is kept)")
     sv.set_defaults(func=cmd_save)
 
     sub.add_parser("list", help="saved APIs with last run and row count").set_defaults(func=cmd_list)
@@ -222,7 +228,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="pull a saved API into its DuckDB table and a Parquet snapshot")
     r.add_argument("name")
-    r.add_argument("--pages", type=_positive_int, help="max pages (default: config default_pages)")
+    g = r.add_mutually_exclusive_group()
+    g.add_argument("--pages", type=_positive_int, help="max pages (default 5, set by default_pages in the config)")
+    g.add_argument("--all", action="store_true", help="fetch every page until the API runs out (many requests: use with care)")
     r.set_defaults(func=cmd_run)
 
     d = sub.add_parser("data", help="show the first rows of an API's table")

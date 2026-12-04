@@ -116,3 +116,33 @@ def test_secret_header_never_printed_or_saved(cfg_ready, site, capsys):
     assert "hunter2" not in out + err and "X-API-Key" in out and "not saved" in out
     assert cli.main(["run", "k"]) == 1
     assert "Phase 3b" in capsys.readouterr().err
+
+
+def test_show_explains_matching_in_plain_words(cfg_ready, site, capsys):
+    site.route = paged([{"fact": "a"}, {"fact": "b"}], per_page=5)
+    cli.main(["save", "facts", site.url()])
+    capsys.readouterr()
+    cli.main(["show", "facts"])
+    assert "matched by their full content, so a changed record becomes a new row" in capsys.readouterr().out
+    site.route = paged([item(1)], per_page=5)
+    cli.main(["save", "ids", site.url()])
+    capsys.readouterr()
+    cli.main(["show", "ids"])
+    assert "a record with the same id updates its row" in capsys.readouterr().out
+
+
+def test_run_all_warns_and_replace_and_widening_messages(cfg_ready, site, capsys):
+    site.route = paged([item(i, n=1) for i in range(1, 6)], per_page=2)
+    cli.main(["save", "things", site.url()])
+    assert cli.main(["save", "things", site.url()]) == 1
+    assert "--replace" in capsys.readouterr().err
+    assert cli.main(["save", "things", site.url(), "--replace"]) == 0
+    assert "Replaced settings of API 'things'" in capsys.readouterr().out
+    assert cli.main(["run", "things", "--all"]) == 0
+    out, err = out_err(capsys)
+    assert "fetched 5 records" in out and "--all fetches every page" in err
+    site.route = paged([item(6, n="x")], per_page=5)
+    assert cli.main(["run", "things", "--pages", "1"]) == 0
+    assert "column n changed to text because of value 'x'" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        cli.main(["run", "things", "--all", "--pages", "2"])

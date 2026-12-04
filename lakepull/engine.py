@@ -25,6 +25,7 @@ from lakepull.redact import is_secret, split_secret_params
 BUILTIN = {"breweries": "https://api.openbrewerydb.org/v1/breweries"}
 KEY_NAMES = ("id", "_id", "uuid", "guid")
 MAX_QUERY_ROWS = 1000
+MAX_ALL_PAGES = 10_000  # safety stop for --all
 EXPORT_FORMATS = {"csv": "(FORMAT CSV, HEADER)", "json": "(FORMAT JSON, ARRAY true)", "parquet": "(FORMAT PARQUET)"}
 
 
@@ -84,12 +85,12 @@ def _pick_key(fields: list[dict]) -> str | None:
     return None
 
 
-def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe) -> SaveResult:
+def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False) -> SaveResult:
     check_name(name)
-    if apis.exists(name):
+    if apis.exists(name) and not replace:
         raise LakepullError(
             f"API {name!r} is already saved ({apis.api_file(name)}). "
-            f"To replace it run `lakepull remove {name}` first, or pick another name."
+            f"To probe again and replace its settings (the table is kept) add --replace, or pick another name."
         )
     url = url.strip()
     if "@" in urlsplit(url).netloc:
@@ -161,7 +162,8 @@ class RunResult:
     dropped_no_key: int = 0
     not_objects: int = 0
     duplicates: int = 0
-    bad_values: dict = field(default_factory=dict)
+    widened: dict = field(default_factory=dict)  # column -> (old type, value): changed to text
+    new_fields: list[str] = field(default_factory=list)  # added to the saved field list
     notes: list[str] = field(default_factory=list)
 
 
@@ -172,22 +174,24 @@ def _fail(api: SavedApi, what: str, nxt: str) -> LakepullError:
 def _get(session, api: SavedApi, url: str, timeout: float):
     headers = {"Accept": "application/json", **{k: v for k, v in api.headers.items() if k.lower() != "user-agent"}}
     try:
-        resp = session.get(url, headers=headers, timeout=timeout)
+        with session.get(url, headers=headers, timeout=timeout, stream=True) as resp:
+            body, cut = probe.read_capped(resp)
+            s, links, retry_after = resp.status_code, resp.links, resp.headers.get("Retry-After")
     except requests.RequestException as err:
         raise _fail(api, f"the request to {url} failed ({type(err).__name__}: {str(err)[:150]}).", "Check your internet connection and the address in `lakepull show " + api.name + "`, then run again.") from err
-    s = resp.status_code
     if s in (401, 403):
         raise _fail(api, f"the server refused access ({s}) at {url}.", "It probably needs a key, which lakepull cannot store yet (Phase 3b), or it blocks this client. Run `lakepull probe` on the address to see what it says.")
     if s == 404:
-        raise _fail(api, f"nothing found (404) at {url}.", f"The API may have moved. Check its documentation, then save it again with `lakepull remove {api.name}` and `lakepull save {api.name} <new url>`.")
+        raise _fail(api, f"nothing found (404) at {url}.", f"The API may have moved. Check its documentation, then save it again with `lakepull save {api.name} <new url> --replace`.")
     if s == 429:
-        wait = resp.headers.get("Retry-After")
-        raise _fail(api, "the API says too many requests (429).", f"Wait {wait + ' seconds' if wait and wait.isdigit() else 'a few minutes'}, then run again, maybe with fewer --pages.")
-    if not resp.ok:
+        raise _fail(api, "the API says too many requests (429).", f"Wait {retry_after + ' seconds' if retry_after and retry_after.isdigit() else 'a few minutes'}, then run again, maybe with fewer --pages.")
+    if not 200 <= s < 300:
         raise _fail(api, f"the server answered HTTP {s} for {url} (after retries).", "Wait a few minutes and run again. If it keeps failing, check the API's status page.")
+    if cut:
+        raise _fail(api, f"the answer from {url} is larger than {probe.MAX_BYTES // 1_000_000} MB, so lakepull stopped reading it to protect your memory.", "Ask for less: look in the API's documentation for a limit or per_page option, add it to the address (for example ?limit=20), and save again with --replace.")
     try:
-        return resp.json(), resp.links
-    except ValueError as err:
+        return json.loads(body.decode("utf-8-sig")), links
+    except (ValueError, UnicodeDecodeError) as err:
         raise _fail(api, f"the answer from {url} is not valid JSON.", f"The API may have changed. Run `lakepull probe {url}` to see what it returns.") from err
 
 
@@ -223,6 +227,8 @@ def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str]) -> t
         records.extend(recs)
         n += 1
         if n >= pages or hint["style"] == "none":
+            if n >= MAX_ALL_PAGES:
+                notes.append(f"Stopped at the safety limit of {MAX_ALL_PAGES} pages.")
             break
         nxt = paginate.next_url(hint, url, links, data, len(recs))
         if nxt is None:
@@ -231,7 +237,7 @@ def fetch_records(cfg: Config, api: SavedApi, pages: int, notes: list[str]) -> t
     return records, n
 
 
-def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.probe) -> RunResult:
+def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.probe, all_pages: bool = False) -> RunResult:
     notes: list[str] = []
     api = get_api(cfg, name, notes, probe_fn)
     if api.secret_names:
@@ -240,7 +246,7 @@ def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.pro
             f"it needs secret value(s) ({', '.join(api.secret_names)}) that lakepull does not store yet.",
             "Key support arrives in Phase 3b; until then only APIs without a key can be run.",
         )
-    pages = pages if pages is not None else cfg.default_pages
+    pages = MAX_ALL_PAGES if all_pages else pages if pages is not None else cfg.default_pages
     records, n_pages = fetch_records(cfg, api, pages, notes)
     result = RunResult(name, n_pages, len(records), notes=notes)
     if not records:
@@ -253,18 +259,40 @@ def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.pro
         key = (info.key if info else api.primary_key) or None
         if key == schema.HASH_COLUMN:
             key = None
-        t = transform.transform(records, key, info.columns if info else {})
+        try:
+            t = transform.transform(records, key, info.columns if info else {})
+        except LakepullError as err:
+            raise _fail(api, f"{err}. Nothing was written.", f"Check the API's documentation for what its key field holds, then save it again with `lakepull save {name} <url> --replace`.") from err
         result.key, result.key_is_hash = t.columns[0].name, key is None
         result.added_columns = [c.name for c in t.columns if info and c.name not in info.columns]
         result.dropped_no_key, result.not_objects = t.dropped_no_key, t.not_objects
-        result.duplicates, result.bad_values = t.duplicates, t.bad_values
+        result.duplicates, result.widened = t.duplicates, t.widened
         if not t.rows:
             raise _fail(api, f"none of the {len(records)} fetched records had a usable {result.key!r} value, so nothing was written.", f"The API may have changed. Run `lakepull probe {api.url}` and save it again.")
         loaded = load.upsert(cfg.db_path, cfg.lake_dir, name, name, t.columns, t.rows)
     except duckdb.Error as err:
         raise _fail(api, f"could not write to the database ({err}).", "If another lakepull command is running, wait for it to finish and run again.") from err
     result.new, result.updated, result.parquet = loaded
+    _update_fields(api, t.columns, result)
     return result
+
+
+def _update_fields(api: SavedApi, columns, result: RunResult) -> None:
+    """Keep the saved field list in step with the table: add new fields, record columns changed to text."""
+    have = {f["name"]: f for f in api.fields}
+    changed = False
+    for c in columns:
+        if c.name in schema.RESERVED:
+            continue
+        if c.name not in have:
+            api.fields.append({"name": c.name, "type": c.sql_type})
+            result.new_fields.append(c.name)
+            changed = True
+        elif c.name in result.widened and have[c.name]["type"] != "VARCHAR":
+            have[c.name]["type"] = "VARCHAR"
+            changed = True
+    if changed:
+        apis.write(api)
 
 
 # ---------- list / show ----------
@@ -340,12 +368,19 @@ class Rows:
     truncated: bool = False
 
 
+def _order_by(cfg: Config, name: str) -> str:
+    """Oldest load first, then by key: the same order every time."""
+    info = load.inspect(cfg.db_path, name)
+    cols = [c for c in ("ingested_at", info.key) if c and c in info.columns]
+    return " ORDER BY " + ", ".join(schema.ident(c) for c in cols) if cols else ""
+
+
 def get_rows(cfg: Config, name: str, limit: int = 10) -> Rows:
     _require_table(cfg, name)
     con = duckdb.connect(str(cfg.db_path), read_only=True)
     try:
         tbl = schema.ident(name)
-        cur = con.execute(f"SELECT * FROM {tbl} LIMIT ?", [limit])
+        cur = con.execute(f"SELECT * FROM {tbl}{_order_by(cfg, name)} LIMIT ?", [limit])
         cols = [d[0] for d in cur.description]
         rows = cur.fetchall()
         total = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
@@ -424,10 +459,11 @@ def export_api(cfg: Config, name: str, fmt: str, path: Path | None = None) -> Ex
         if path.exists():
             raise LakepullError(f"API {name!r}: {path} already exists and lakepull will not overwrite it. Give a different path, or delete that file first.")
     path.parent.mkdir(parents=True, exist_ok=True)
+    order = _order_by(cfg, name)
     con = duckdb.connect(str(cfg.db_path), read_only=True)
     try:
         tbl = schema.ident(name)
-        con.execute(f"COPY (SELECT * FROM {tbl}) TO ? {EXPORT_FORMATS[fmt]}", [str(path)])
+        con.execute(f"COPY (SELECT * FROM {tbl}{order}) TO ? {EXPORT_FORMATS[fmt]}", [str(path)])
         rows = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
     except (duckdb.Error, OSError) as err:
         raise LakepullError(f"API {name!r}: export to {path} failed ({err}). Check that the folder is writable, then try again.") from err
