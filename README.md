@@ -160,3 +160,7 @@ lakepull key remove nasa               # delete it (every saved API on that host
 - Removing an API with `lakepull remove` also deletes the stored key, unless another saved API on the same host still uses it. The key is only sent to the website of the API's address, never to a redirect elsewhere.
 
 The built-in example needs no key.
+
+## Tests
+
+`pytest` runs the quick tests only (TUI tests are skipped), `pytest -m tui` runs only the TUI tests, `pytest -m ""` runs everything (what CI does).

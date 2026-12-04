@@ -142,3 +142,12 @@ def paged(items, per_page=2, wrap="data"):
 
 def item(i, **extra):
     return {"id": i, "name": f" Item {i} ", "address": {"city": f"c{i}", "geo": {"lat": i}}, "tags": ["a", "b"], **extra}
+
+
+TUI_FILES = {"test_tui.py", "test_tui_simple.py"}
+
+
+def pytest_collection_modifyitems(items):
+    for it in items:
+        if it.path.name in TUI_FILES:
+            it.add_marker(pytest.mark.tui)

@@ -3,6 +3,8 @@
 Nothing here touches the internet or the real keychain (conftest swaps in an in-memory one).
 """
 
+import dataclasses
+
 import keyring
 import pytest
 from keyring.backends import fail
@@ -362,12 +364,13 @@ def test_errors_during_run_never_show_a_query_key(cfg_ready, site, monkeypatch):
     monkeypatch.setenv("LAKEPULL_KEY_K", KEY)
     engine.save_api(cfg_ready, "k", site.url(), key=keys.Key(keys.Placement("query", "my_own_name"), KEY, "LAKEPULL_KEY_K"))
     site.route = lambda req: Resp({}, status=500)
+    quick = dataclasses.replace(cfg_ready, max_retries=0)  # default retries sleep ~3 s of backoff each
     with pytest.raises(LakepullError) as err:
-        engine.run_api(cfg_ready, "k")
+        engine.run_api(quick, "k")
     assert KEY not in str(err.value)
     site.close()
     with pytest.raises(LakepullError) as err:
-        engine.run_api(cfg_ready, "k")
+        engine.run_api(quick, "k")
     assert KEY not in str(err.value) and "failed" in str(err.value)
 
 

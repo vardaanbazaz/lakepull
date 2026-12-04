@@ -2,6 +2,13 @@
 
 Newest first.
 
+### 2026-12-05 — Quick tests by default, TUI tests behind a marker
+- **Decision:** `tests/conftest.py` marks every test in `test_tui.py` and `test_tui_simple.py` as `tui` (by file name); pyproject registers the marker and sets `addopts = '-m "not tui"'`. CI runs `pytest -q -m ""`, which replaces the filter and selects all 437. `test_errors_during_run_never_show_a_query_key` uses `max_retries=0` (it waited out about 6 s of retry backoff).
+- **Why:** The full suite takes many minutes; the TUI tests are the slow, memory-heavy part and are rarely what a local edit needs.
+- **Alternatives considered:** Marking each test by hand (easy to forget on new tests); a separate CI job for TUI (more config, no gain); `-p no:...` or a custom CLI flag (the marker is standard).
+- **Tradeoff accepted:** A plain local `pytest` no longer covers the TUI; run `pytest -m tui` before pushing TUI changes.
+- **Source:** `made-now`
+
 ### 2026-12-04 — Test suite must pass on Python 3.11 before a push
 - **Decision:** Run the full suite on Python 3.11 (the minimum in pyproject) as well as the current Python before every push.
 - **Why:** CI failed since Phase 3a: nested same-quote f-strings (`f"{plural(n, "row")}"`, valid only on 3.12+) were a SyntaxError on 3.11, and `export <name> --csv <path>` broke on 3.11 argparse (`main` now takes the stray path from `parse_known_args`).

@@ -27,3 +27,5 @@ packages = ["lakepull"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = '-m "not tui"'
+markers = ["tui: slow full-screen tests (run with: pytest -m tui)"]
