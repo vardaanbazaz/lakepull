@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | `init` | `cli.py:cmd_init` | `config.py:init` writes config (if absent) and creates the data folder |
 | `probe <url> [--header H]... [--pages 1-5] [--json] [--key-env VAR] [--key-in P]` | `cli.py:cmd_probe` | see "Call graph for `probe`" |
-| `save <name> <url> [--header H]... [--pages] [--replace] [--match F1,F2] [--key-env VAR] [--key-in P]` | `cli.py:cmd_save` | `engine.py:save_api`; key flow below |
+| `save <name> <url> [--header H]... [--pages] [--replace] [--match F1,F2] [--dates day-first\|month-first] [--key-env VAR] [--key-in P]` | `cli.py:cmd_save` | `engine.py:save_api`; key flow below |
 | `list` | `cli.py:cmd_list` | `engine.py:list_apis`, `engine.py:unsaved_builtins` |
 | `show <name>` | `cli.py:cmd_show` | `engine.py:show_api` |
 | `run <name> [--pages N \| --all]` | `cli.py:cmd_run` | `engine.py:run_api` |

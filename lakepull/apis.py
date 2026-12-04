@@ -24,6 +24,7 @@ class SavedApi:
     fields: list = field(default_factory=list)  # [{name, type}] as detected when saved
     primary_key: str | None = None
     auth: dict = field(default_factory=dict)  # needed, header_names, query_params, status
+    dates: str = ""  # "day-first" or "month-first": how DD-MM-YYYY style dates are read ("" = only when certain)
     match: list[str] = field(default_factory=list)  # --match fields: together they identify a record (used instead of primary_key)
 
     @property
@@ -81,6 +82,8 @@ def to_toml(api: SavedApi) -> str:
         out.append(f"primary_key = {_s(api.primary_key)}")
     if api.match:
         out.append(f"match = {_list(api.match)}")
+    if api.dates:
+        out.append(f"dates = {_s(api.dates)}")
     out += ["", "[headers]", *(f"{_s(k)} = {_s(v)}" for k, v in api.headers.items())]
     out += ["", "[pagination]", f"style = {_s(p.get('style', 'none'))}", f"confidence = {_s(p.get('confidence', 'guessed'))}"]
     if p.get("via"):
@@ -137,6 +140,7 @@ def load(name: str) -> SavedApi:
             fields=[{"name": str(f["name"]), "type": str(f["type"])} for f in raw.get("fields", [])],
             primary_key=raw.get("primary_key"),
             match=[str(x) for x in raw.get("match", [])],
+            dates=str(raw.get("dates", "")),
             auth=dict(raw.get("auth", {})),
         )
     except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError, KeyError, ValueError, TypeError, AttributeError) as err:

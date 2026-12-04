@@ -1,0 +1,98 @@
+"""Identifier columns stay text, `save --dates`, `show` types from the table."""
+
+from datetime import datetime
+
+import pytest
+
+from lakepull import apis, cli, engine, load
+from lakepull.schema import ID_WORDS, infer_type, looks_like_id
+from lakepull.transform import transform
+from conftest import paged
+
+
+@pytest.mark.parametrize("name", ["id", "ID", "user_id", "pollutant_id", "uid", "Pincode", "pin", "zip_code", "phone", "Mobile_no", "contact", "account_no", "aadhaar", "ifsc", "state_code", "valid"])
+def test_identifier_names(name):
+    assert looks_like_id(name) and infer_type(["560001", "560002"], name=name) == "VARCHAR"
+
+
+@pytest.mark.parametrize("name", ["avg_value", "latitude", "count", "price", ""])
+def test_other_names_still_become_numbers(name):
+    assert not looks_like_id(name) and infer_type(["560001", "560002"], name=name) == "BIGINT"
+
+
+def test_json_numbers_in_an_id_column_stay_numbers_and_the_list_is_one_place():
+    assert infer_type([1, 2], name="id") == "BIGINT"
+    assert "pincode" in ID_WORDS
+
+
+def test_id_column_loads_as_text_end_to_end(cfg_ready, site):
+    site.route = paged([{"id": "1", "pincode": "560001", "n": "5"}, {"id": "2", "pincode": "560002", "n": "6"}], per_page=5)
+    engine.save_api(cfg_ready, "p", site.url())
+    engine.run_api(cfg_ready, "p")
+    cols = load.inspect(cfg_ready.db_path, "p").columns
+    assert (cols["id"], cols["pincode"], cols["n"]) == ("VARCHAR", "VARCHAR", "BIGINT")
+
+
+# ---------- --dates ----------
+
+AMB = [{"id": "a", "d": "04-12-2026 14:00:00"}, {"id": "b", "d": "05-11-2026 09:00:00"}]
+
+
+def test_dates_day_first_converts_ambiguous_values():
+    t = transform(AMB, "id", {}, "day-first")
+    assert {c.name: c.sql_type for c in t.columns}["d"] == "TIMESTAMP" and t.notes == []
+    assert t.rows[0][1] == datetime(2026, 12, 4, 14)
+
+
+def test_dates_month_first_reads_the_other_way():
+    t = transform(AMB, "id", {}, "month-first")
+    assert t.rows[0][1] == datetime(2026, 4, 12, 14) and t.rows[1][1] == datetime(2026, 5, 11, 9)
+
+
+def test_dates_set_but_a_value_does_not_fit_stays_text_with_a_note():
+    t = transform([{"id": "a", "d": "13-01-2026"}], "id", {}, "month-first")
+    assert {c.name: c.sql_type for c in t.columns}["d"] == "VARCHAR" and "not valid month-first dates" in t.notes[0]
+
+
+def test_without_dates_behaviour_is_unchanged():
+    t = transform(AMB, "id", {})
+    assert {c.name: c.sql_type for c in t.columns}["d"] == "VARCHAR" and "Column d" in t.notes[0]
+
+
+def test_save_dates_is_stored_used_by_run_and_explained_by_show(cfg_ready, site, capsys):
+    site.route = paged(AMB, per_page=5)
+    assert cli.main(["save", "d", site.url(), "--dates", "day-first"]) == 0
+    assert apis.load("d").dates == "day-first"
+    assert cli.main(["run", "d"]) == 0
+    assert load.inspect(cfg_ready.db_path, "d").columns["d"] == "TIMESTAMP"
+    capsys.readouterr()
+    cli.main(["show", "d"])
+    out = capsys.readouterr().out
+    assert "dates:        day-first (day first: 04-12-2026 is 4 December 2026)" in out
+    assert "  d  TIMESTAMP" in out and "real column types of the table" in out
+
+
+def test_bad_dates_value_is_refused(cfg_ready, site):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["save", "d", site.url(), "--dates", "sideways"])
+    assert e.value.code == 2
+
+
+def test_show_without_dates_or_table_says_so_and_shows_saved_types(cfg_ready, site, capsys):
+    site.route = paged(AMB, per_page=5)
+    cli.main(["save", "d", site.url()])
+    capsys.readouterr()
+    cli.main(["show", "d"])
+    out = capsys.readouterr().out
+    assert "dates:        order not set" in out and "does not exist yet" in out and "  d  VARCHAR" in out
+
+
+def test_replace_dates_on_an_existing_table_keeps_it(cfg_ready, site):
+    site.route = paged(AMB, per_page=5)
+    engine.save_api(cfg_ready, "d", site.url())
+    engine.run_api(cfg_ready, "d")
+    assert load.inspect(cfg_ready.db_path, "d").columns["d"] == "VARCHAR"
+    engine.save_api(cfg_ready, "d", site.url(), replace=True, dates="day-first")
+    assert apis.load("d").dates == "day-first"
+    r = engine.run_api(cfg_ready, "d")  # the table keeps its text type: its types win
+    assert load.inspect(cfg_ready.db_path, "d").columns["d"] == "VARCHAR" and r.updated == 2

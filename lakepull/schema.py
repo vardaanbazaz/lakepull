@@ -48,6 +48,14 @@ _DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)\.[0-9]+")
 # DD-MM-YYYY or DD/MM/YYYY, optional HH:MM or HH:MM:SS. Day first only: lakepull never guesses month first.
 _DATE = re.compile(r"(\d{1,2})([-/])(\d{1,2})\2(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?")
 TIME_TYPE = "TIMESTAMP"
+# A column whose name is one of these (or ends in "id", or contains one of ID_WORDS) holds codes: digit-only text stays text.
+ID_WORDS = ("code", "pin", "pincode", "zip", "phone", "mobile", "contact", "account", "aadhaar", "ifsc", "uid")
+DATE_ORDERS = ("day-first", "month-first")
+
+
+def looks_like_id(name: str) -> bool:
+    low = name.lower()
+    return low.endswith("id") or any(w in low for w in ID_WORDS)  # "id" and "_id" are covered by endswith("id")
 
 
 def is_missing(value: Any) -> bool:
@@ -67,17 +75,20 @@ def kind(sql_type: str) -> str:
     return "text"
 
 
-def _date_parts(text: str):
-    """(first number, second number, datetime or None) for a DD-MM-YYYY style text, None when it is not shaped like one."""
+def _date_parts(text: str, month_first: bool = False):
+    """(first number, second number, datetime or None) for a DD-MM-YYYY style text (MM-DD-YYYY when `month_first`), None when it is not shaped like one."""
     m = _DATE.fullmatch(text.strip())
     if not m:
         return None
     d, _, mo, y, hh, mi, ss = m.groups()
+    first, second = int(d), int(mo)
+    if month_first:
+        d, mo = mo, d
     try:
         when = datetime(int(y), int(mo), int(d), int(hh or 0), int(mi or 0), int(ss or 0))
     except ValueError:
         when = None  # impossible as day-first (month 13, day 31 of a short month, hour 25 ...)
-    return int(d), int(mo), when
+    return first, second, when
 
 
 def date_order(values) -> str:
@@ -91,11 +102,13 @@ def date_order(values) -> str:
     return "mixed" if first and second else "day" if first else "month" if second else "unclear"
 
 
-def date_note(name: str, values, day_first: bool) -> str:
+def date_note(name: str, values, day_first: bool, dates: str = "") -> str:
     """Why a text column that looks like dates was not made a TIMESTAMP ("" when it is not date-like)."""
     order = date_order(values)
     if not order:
         return ""
+    if dates:
+        return f"Column {name} looks like dates but some values are not valid {dates} dates (the order set with --dates), so it was kept as text."
     if order == "unclear" and not day_first:
         return (f"Column {name} looks like dates (DD-MM-YYYY?) but was kept as text: every value could be day-first or month-first "
                 "(no day above 12 in the values seen, and no other date column proves the order). Fetch more pages (--pages) to settle it.")
@@ -106,7 +119,7 @@ def date_note(name: str, values, day_first: bool) -> str:
     return f"Column {name} looks like dates but some values are not valid day-first dates, so it was kept as text."
 
 
-def infer_type(values, day_first: bool = False) -> str:
+def infer_type(values, day_first: bool = False, name: str = "", dates: str = "") -> str:
     """Column type for a set of values: BIGINT, DOUBLE, BOOLEAN, TIMESTAMP, else VARCHAR (text or JSON).
 
     Missing-value words (NA, N/A, -, null, ...) are ignored. Numbers written as text ("19", "4.5") count as numbers,
@@ -122,12 +135,17 @@ def infer_type(values, day_first: bool = False) -> str:
         return "BOOLEAN"
     if vals and seen == {str}:
         texts = [v.strip() for v in vals]
+        if looks_like_id(name):
+            return "VARCHAR"
         if all(_WHOLE.fullmatch(t) and abs(int(t)) < 2**63 for t in texts):
             return "BIGINT"
         if all(_WHOLE.fullmatch(t) or _DECIMAL.fullmatch(t) for t in texts) and not any(len(t.lstrip("-")) > 15 for t in texts):
             return "DOUBLE"
         order = date_order(texts)
-        if order == "day" or (order == "unclear" and day_first):
+        if dates and order:  # the order was told: no guessing, every value must be valid in it
+            if all(_date_parts(t, dates == "month-first")[2] for t in texts):
+                return TIME_TYPE
+        elif order == "day" or (order == "unclear" and day_first):
             if all(_date_parts(t)[2] for t in texts):
                 return TIME_TYPE
     return "VARCHAR"
@@ -143,7 +161,7 @@ def build_ddl(table: str, columns: list[Column]) -> str:
     return f"CREATE TABLE IF NOT EXISTS {ident(table)} (\n  {cols}\n)"
 
 
-def coerce(value: Any, sql_type: str) -> Any:
+def coerce(value: Any, sql_type: str, dates: str = "") -> Any:
     """Coerce one raw API value to its column's type. Raises ValueError when it does not fit."""
     k = kind(sql_type)
     if value is None or (k != "text" and is_missing(value)):
@@ -157,7 +175,7 @@ def coerce(value: Any, sql_type: str) -> Any:
     if isinstance(value, (dict, list)):
         raise ValueError("nested value")
     if k == "time":
-        parts = _date_parts(value) if isinstance(value, str) else None
+        parts = _date_parts(value, dates == "month-first") if isinstance(value, str) else None
         if not parts or parts[2] is None:
             raise ValueError("not a day-first date")
         return parts[2]

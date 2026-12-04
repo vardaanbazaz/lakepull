@@ -105,7 +105,7 @@ def _check_match(name: str, match: list[str], fields: list[dict]) -> list[str]:
     return out
 
 
-def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False, key: keys.Key | None = None, match: list[str] | None = None) -> SaveResult:
+def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False, key: keys.Key | None = None, match: list[str] | None = None, dates: str = "") -> SaveResult:
     check_name(name)
     if apis.exists(name) and not replace:
         raise LakepullError(
@@ -142,6 +142,7 @@ def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = 
         fields=fields,
         primary_key=None if match else _pick_key(result.fields),
         match=match,
+        dates=dates,
         auth={"needed": result.auth.get("needed", "no"), "header_names": secret_headers, "query_params": secret_params},
     )
     if key:
@@ -381,7 +382,7 @@ def run_api(cfg: Config, name: str, pages: int | None = None, probe_fn=probe.pro
         if key == [schema.HASH_COLUMN]:
             key = []
         try:
-            t = transform.transform(records, key, info.columns if info else {})
+            t = transform.transform(records, key, info.columns if info else {}, api.dates)
         except LakepullError as err:
             raise _fail(api, f"{err}. Nothing was written.", f"Check the API's documentation for what its key field holds, then save it again with `lakepull save {name} <url> --replace`.") from err
         result.keys = [c.name for c in t.columns if c.primary_key]
@@ -465,13 +466,15 @@ class ShowResult:
     report_path: Path | None
     notes: list[str]
     key_source: str | None = None  # where the key is kept, None when it is not found
+    types: dict = field(default_factory=dict)  # column -> real type in the table; empty when there is no table yet
 
 
 def show_api(cfg: Config, name: str, probe_fn=probe.probe) -> ShowResult:
     notes: list[str] = []
     api = get_api(cfg, name, notes, probe_fn)
     found = keys.get(name, keys.host_of(api.url))
-    return ShowResult(api, apis.api_file(name), latest_report(cfg, name), notes, found.source if found else None)
+    info = load.inspect(cfg.db_path, name)
+    return ShowResult(api, apis.api_file(name), latest_report(cfg, name), notes, found.source if found else None, info.columns if info else {})
 
 
 # ---------- data / query / export ----------

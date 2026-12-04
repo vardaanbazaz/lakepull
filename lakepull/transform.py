@@ -44,7 +44,7 @@ def record_hash(rec: dict) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def transform(raw: list, keys: list[str] | str | None, existing: dict[str, str]) -> Transformed:
+def transform(raw: list, keys: list[str] | str | None, existing: dict[str, str], dates: str = "") -> Transformed:
     """`keys`: the primary-key column(s) (one id column, or the --match fields), or None to use a hash of the whole record.
 
     `existing`: column -> type of the table already in the database ({} if none). Its types win,
@@ -81,8 +81,8 @@ def transform(raw: list, keys: list[str] | str | None, existing: dict[str, str])
         elif n == HASH_COLUMN:
             types[n] = "VARCHAR"
         else:
-            types[n] = infer_type(values[n], day_first)
-            if types[n] == "VARCHAR" and (note := date_note(n, values[n], day_first)):
+            types[n] = infer_type(values[n], day_first, n, dates)
+            if types[n] == "VARCHAR" and (note := date_note(n, values[n], day_first, dates)):
                 notes.append(note)
     columns = [Column(n, types[n], primary_key=(n in key_names)) for n in names]
 
@@ -90,7 +90,7 @@ def transform(raw: list, keys: list[str] | str | None, existing: dict[str, str])
     for i, c in enumerate(columns):
         for flat in flats:
             try:
-                coerce(flat.get(c.name), c.sql_type)
+                coerce(flat.get(c.name), c.sql_type, dates)
             except ValueError:
                 if c.primary_key:
                     raise LakepullError(
@@ -105,7 +105,7 @@ def transform(raw: list, keys: list[str] | str | None, existing: dict[str, str])
     dropped = duplicates = 0
     width = len(key_names)
     for flat in flats:
-        row = tuple(coerce(flat.get(c.name), c.sql_type) for c in columns)
+        row = tuple(coerce(flat.get(c.name), c.sql_type, dates) for c in columns)
         if any(v is None for v in row[:width]):
             dropped += 1
             continue

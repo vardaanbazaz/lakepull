@@ -6,7 +6,7 @@ import re
 import sys
 from pathlib import Path
 
-from lakepull import __version__, apis, config, engine, keys, probe, report
+from lakepull import __version__, apis, config, engine, keys, probe, report, schema
 from lakepull.errors import LakepullError, UsageError
 from lakepull.redact import looks_secret_value
 from lakepull.text import plural
@@ -143,7 +143,7 @@ def cmd_save(args) -> None:
     match = [m.strip() for m in args.match.split(",") if m.strip()] if args.match else []
     if args.match is not None and not match:
         raise UsageError("--match needs the names of the fields that identify a record, separated by commas, for example --match station,pollutant_id,last_update.")
-    save = lambda k: engine.save_api(cfg, args.name, args.url, headers, args.pages, replace=args.replace, key=k, match=match)  # noqa: E731
+    save = lambda k: engine.save_api(cfg, args.name, args.url, headers, args.pages, replace=args.replace, key=k, match=match, dates=args.dates or "")  # noqa: E731
     try:
         res = save(key)
     except engine.NotSaved as err:
@@ -207,9 +207,14 @@ def cmd_show(args) -> None:
         print(f"key:          goes in {place.words}; {'found in the ' + res.key_source if res.key_source else 'not stored on this machine: run `lakepull key set ' + api.name + '`'}")
     elif api.secret_names:
         print(f"key:          needed, place not known yet: run `lakepull key set {api.name}`")
-    print(f"fields:       {len(api.fields)}")
+    if api.dates:
+        what = "day first: 04-12-2026 is 4 December 2026" if api.dates == "day-first" else "month first: 04-12-2026 is 12 April 2026"
+        print(f"dates:        {api.dates} ({what}). Date-like text becomes a TIMESTAMP in that order, even when it is ambiguous")
+    else:
+        print("dates:        order not set. Date-like text (DD-MM-YYYY) becomes a TIMESTAMP only when the order is certain (a day above 12); set it with `save --replace --dates day-first|month-first`")
+    print(f"fields:       {len(api.fields)} ({'types are the real column types of the table' if res.types else 'types as guessed when saved; the table does not exist yet'})")
     for f in api.fields:
-        print(f"  {f['name']}  {f['type']}")
+        print(f"  {f['name']}  {res.types.get(f['name'], f['type'])}")
     print(f"latest report: {res.report_path or '(none)'}")
 
 
@@ -396,6 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("url")
     sv.add_argument("--header", action="append", default=[], metavar='"Name: value"', help="send a header while probing; secrets are never saved")
     sv.add_argument("--pages", type=_pages_1_to_5, default=2, help="pages to sample, 1-5 (default 2)")
+    sv.add_argument("--dates", choices=schema.DATE_ORDERS, help="how DD-MM-YYYY style dates are read; set, they become TIMESTAMP even when 04-12-2026 could be either order")
     sv.add_argument("--match", metavar="field1,field2,...", help="the fields that together identify a record (a composite key, used instead of record_hash)")
     sv.add_argument("--replace", action="store_true", help="probe again and overwrite the saved settings (the table is kept)")
     sv.add_argument("--key-env", metavar="VAR", help="read the API key from this environment variable (give its NAME, not the key)")
