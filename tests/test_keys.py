@@ -62,7 +62,7 @@ def test_prompt_flow_save_finds_place_stores_key_and_run_uses_it(cfg_ready, site
     assert cli.main(["save", "k", site.url()]) == 0
     out = capsys.readouterr()
     assert asked == [ASK + "\n> "]
-    assert "Found where the key goes: header X-API-Key (attempt 2 of 8)" in out.out
+    assert "Found where the key goes: header X-API-Key (attempt 2 of 9)" in out.out
     assert "stored in your system keychain" in out.out
     assert fake_keyring.store == {("lakepull", "k"): KEY}
     api = apis.load("k")
@@ -93,7 +93,7 @@ def test_probe_asks_too_and_uses_the_key_for_that_probe_only(cfg_ready, site, te
     site.route = keyed("query", "api_key")
     assert cli.main(["probe", site.url()]) == 0
     out = capsys.readouterr()
-    assert "query parameter api_key (attempt 3 of 8)" in out.out and "Works, with the key you gave" in out.out
+    assert "query parameter api_key (attempt 3 of 9)" in out.out and "Works, with the key you gave" in out.out
     assert fake_keyring.store == {}  # probe has no name to keep a key under
     assert_no_key_anywhere(tmp_path)
     assert KEY not in out.out + out.err
@@ -111,8 +111,8 @@ def test_probe_without_terminal_or_key_explains(cfg_ready, site, monkeypatch, ca
 
 @pytest.mark.parametrize(
     "place,name,prefix,attempt",
-    [("header", "Authorization", "Bearer ", 1), ("header", "X-API-Key", "", 2), ("query", "api_key", "", 3), ("query", "apikey", "", 4),
-     ("query", "key", "", 5), ("query", "appid", "", 6), ("query", "access_key", "", 7), ("query", "token", "", 8)],
+    [("header", "Authorization", "Bearer ", 1), ("header", "X-API-Key", "", 2), ("query", "api_key", "", 3), ("query", "api-key", "", 4),
+     ("query", "apikey", "", 5), ("query", "key", "", 6), ("query", "appid", "", 7), ("query", "access_key", "", 8), ("query", "token", "", 9)],
 )
 def test_search_order_and_stop_at_first_success(site, place, name, prefix, attempt):
     site.route = keyed(place, name, prefix)
@@ -121,11 +121,11 @@ def test_search_order_and_stop_at_first_success(site, place, name, prefix, attem
     assert len(site.requests) == attempt  # stopped at the first success
 
 
-def test_attempt_limit_is_eight_requests(site):
+def test_attempt_limit_is_nine_requests(site):
     site.route = lambda req: Resp({}, status=401)
-    with pytest.raises(keys.KeyNotAccepted, match=r"all 8 places.*--key-in header:<Name> or query:<name>"):
+    with pytest.raises(keys.KeyNotAccepted, match=r"all 9 places.*--key-in header:<Name> or query:<name>"):
         keys.locate(KEY, site.url())
-    assert len(site.requests) == 8
+    assert len(site.requests) == 9
 
 
 def test_attempt_limit_holds_with_a_longer_list(site, monkeypatch):
@@ -133,7 +133,7 @@ def test_attempt_limit_holds_with_a_longer_list(site, monkeypatch):
     site.route = lambda req: Resp({}, status=403)
     with pytest.raises(keys.KeyNotAccepted):
         keys.locate(KEY, site.url())
-    assert len(site.requests) == 8
+    assert len(site.requests) == 9
 
 
 @pytest.mark.parametrize("status", [429, 500, 404])
@@ -199,7 +199,7 @@ def test_wrong_key_is_reported_not_saved(cfg_ready, site, monkeypatch, capsys):
     site.route = keyed("header", "X-API-Key")
     assert cli.main(["save", "w", site.url(), "--key-env", "MY_KEY"]) == 1
     err = capsys.readouterr().err
-    assert "all 8 places" in err and "wrong-key-value" not in err and apis.names() == []
+    assert "all 9 places" in err and "wrong-key-value" not in err and apis.names() == []
 
 
 # ---------- keychain and the fallback ----------
@@ -266,7 +266,7 @@ def test_key_set_searches_when_nothing_says_where(cfg_ready, site, monkeypatch, 
     site.route = keyed("query", "appid")
     monkeypatch.setenv("MY_KEY", KEY)
     assert cli.main(["key", "set", "k", "--key-env", "MY_KEY"]) == 0
-    assert "query parameter appid (attempt 6 of 8)" in capsys.readouterr().out
+    assert "query parameter appid (attempt 7 of 9)" in capsys.readouterr().out
     assert apis.load("k").key_placement.text == "query:appid"
 
 
@@ -394,3 +394,10 @@ def test_key_is_not_sent_to_another_website(cfg_ready, site, monkeypatch):
         other.close()
 
 
+
+
+def test_api_key_with_a_hyphen_is_masked_by_name():
+    from lakepull.redact import looks_secret_name, mask_url
+
+    assert looks_secret_name("api-key") and looks_secret_name("API-KEY")
+    assert "short" not in mask_url("https://x.test/r?api-key=short&format=json") and "format=json" in mask_url("https://x.test/r?api-key=short&format=json")

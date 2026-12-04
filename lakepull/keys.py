@@ -19,7 +19,7 @@ from lakepull.redact import scrub
 
 SERVICE = "lakepull"
 TIMEOUT = 20.0
-MAX_ATTEMPTS = 8
+MAX_ATTEMPTS = 9
 NOT_THIS_PLACE = {400, 401, 403, 422}  # answers that mean "wrong place or wrong key": try the next place
 _TOKEN = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 
@@ -43,7 +43,7 @@ class Placement:
 CANDIDATES = (
     Placement("header", "Authorization", "Bearer "),
     Placement("header", "X-API-Key"),
-    *(Placement("query", n) for n in ("api_key", "apikey", "key", "appid", "access_key", "token")),
+    *(Placement("query", n) for n in ("api_key", "api-key", "apikey", "key", "appid", "access_key", "token")),
 )
 
 

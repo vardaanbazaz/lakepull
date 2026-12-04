@@ -105,7 +105,7 @@ flowchart TD
     cmd --> first[engine.py:save_api / probe.py:probe: first try, with the key only if --key-env AND --key-in]
     first -->|outcome auth| get[cli.py:_get_key: --key-env, stored key, or hidden prompt cli.py:_ask_hidden]
     get -->|no terminal, no key| help[error: use --key-env]
-    get --> find[cli.py:_find_place -> keys.py:locate: up to 8 requests]
+    get --> find[cli.py:_find_place -> keys.py:locate: up to 9 requests]
     find --> second[save_api / probe again, with keys.Key]
     second --> apply[probe.py:_Client.get -> keys.py:apply]
     second --> store[engine.py:save_api -> keys.py:store: keychain, else tells the user to set LAKEPULL_KEY_NAME]

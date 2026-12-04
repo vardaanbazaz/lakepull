@@ -83,7 +83,7 @@ The config is TOML. `lakepull init` writes it with the defaults and never overwr
 
 ## API keys
 
-You never put a key in a file. When `probe` or `save` gets a 401 or 403 in a terminal, lakepull asks: *This API needs a key. Paste it (it will be hidden), or press Enter to skip.* It then finds where the key goes by trying, in order, the header `Authorization: Bearer`, the header `X-API-Key`, then the query parameters `api_key`, `apikey`, `key`, `appid`, `access_key`, `token` (at most 8 requests, stopping at the first success) and says which one worked.
+You never put a key in a file. When `probe` or `save` gets a 401 or 403 in a terminal, lakepull asks: *This API needs a key. Paste it (it will be hidden), or press Enter to skip.* It then finds where the key goes by trying, in order, the header `Authorization: Bearer`, the header `X-API-Key`, then the query parameters `api_key`, `api-key`, `apikey`, `key`, `appid`, `access_key`, `token` (at most 9 requests, stopping at the first success) and says which one worked.
 
 ```
 lakepull save nasa "https://api.nasa.gov/planetary/apod?count=5"      # asks for the key (hidden)

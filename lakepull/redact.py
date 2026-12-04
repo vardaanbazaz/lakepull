@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlu
 MASK = "***"
 
 # Header and query-parameter names. Broad on purpose: a false positive only shows "***".
-_NAME = re.compile(r"authorization|cookie|key|token|secret|passw|credential|signature|app_?id", re.I)
+_NAME = re.compile(r"authorization|cookie|api-key|key|token|secret|passw|credential|signature|app_?id", re.I)
 # Field names inside API responses. Narrow, so `keys_url` or `author` are not hidden.
 _FIELD = re.compile(
     r"^(api_?key|access_?token|refresh_?token|id_?token|token|secret|client_secret|password|passwd|authorization)$"
