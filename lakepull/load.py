@@ -33,21 +33,23 @@ def inspect(db_path: Path, table: str) -> TableInfo | None:
         return None
     con = duckdb.connect(str(db_path), read_only=True)
     try:
-        cols = con.execute(
-            "SELECT column_name, data_type FROM information_schema.columns "
-            "WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position",
-            [table],
-        ).fetchall()
+        try:
+            rows = con.execute("SELECT name, type, pk FROM pragma_table_info(?) ORDER BY cid", [table]).fetchall()
+        except duckdb.CatalogException:
+            return None
+        cols = [(n, t) for n, t, _ in rows]
         if not cols:
             return None
-        pk = con.execute(
-            "SELECT constraint_column_names FROM duckdb_constraints() "
-            "WHERE schema_name = 'main' AND table_name = ? AND constraint_type = 'PRIMARY KEY'",
-            [table],
-        ).fetchone()
+        pk_cols = [n for n, _, is_pk in rows if is_pk]
+        if len(pk_cols) > 1:  # the table order of a composite key may differ from the key order
+            pk_cols = con.execute(
+                "SELECT constraint_column_names FROM duckdb_constraints() "
+                "WHERE schema_name = 'main' AND table_name = ? AND constraint_type = 'PRIMARY KEY'",
+                [table],
+            ).fetchone()[0]
     finally:
         con.close()
-    keys = tuple(pk[0]) if pk else ()
+    keys = tuple(pk_cols)
     return TableInfo(dict(cols), keys[0] if len(keys) == 1 else None, keys)
 
 
@@ -81,7 +83,7 @@ def upsert(
     try:
         con.execute(schema.build_ddl(table, [*columns, INGESTED_AT]))
         have = dict(con.execute(
-            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'main' AND table_name = ?", [table]
+            "SELECT column_name, data_type FROM duckdb_columns() WHERE schema_name = 'main' AND table_name = ?", [table]
         ).fetchall())
         for c in columns:
             if c.name not in have:

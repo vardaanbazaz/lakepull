@@ -318,7 +318,7 @@ def _node_accepts(code, tmp_path):
         return
     path = tmp_path / "snippet.mjs"
     path.write_text(code)
-    done = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+    done = subprocess.run(["node", "--single-threaded", "--check", str(path)], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
 
 
@@ -443,8 +443,8 @@ def test_default_timeout_is_20_seconds():
 
 
 def test_slow_response_is_called_out(site, monkeypatch):
-    monkeypatch.setattr(probe, "SLOW_MS", 100)
-    site.route = lambda req: Resp(rows(1), delay=0.3)
+    monkeypatch.setattr(probe, "SLOW_MS", 20)
+    site.route = lambda req: Resp(rows(1), delay=0.06)
     r = run(site, pages=1)
     assert re.search(r"Slow: took \d+\.\d s\.", r.verdict) and "Answered in" not in r.verdict
     assert len(r.verdict.split(". ")) <= 6

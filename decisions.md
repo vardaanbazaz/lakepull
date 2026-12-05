@@ -2,6 +2,13 @@
 
 Newest first.
 
+### 2026-12-05 — Quick suite 150 s → about 29 s: server shutdown poll, fewer DuckDB opens
+- **Decision:** (1) Test `Site` runs `serve_forever(poll_interval=0.005)`: `shutdown()` waits one poll interval, and the default 0.5 s was paid in every test's teardown (about 90 s of 150 s). (2) Every test's DuckDB connection gets `threads=1` (autouse fixture in `conftest.py`; DuckDB 2.0 starts a thread per core on each open, about 10 ms). (3) `load.inspect` reads columns and key with one `pragma_table_info` query; `duckdb_constraints()` is queried only for a composite key (the table order of its columns may not be the key order); `upsert` and `inspect` no longer use `information_schema` (about 25 ms cheaper per open). (4) `engine._require_table` returns the `TableInfo`; `_order_by` takes it, so `get_rows` opens the database once for inspection instead of three times and `export_api` twice; `footprint` opens once (count; no table is a `CatalogException`). (5) Slow-response test uses `SLOW_MS=20` and a 0.06 s delay; `node --check` runs `--single-threaded`.
+- **Why:** Measured: teardown 90.6 s, call 54.6 s, setup 2.8 s. A DuckDB open costs about 60 ms of CPU even in memory; 270 opens in the suite were 17 s. No sleeps, retry backoff, keyring or platformdirs cost showed up (retry tests already use `max_retries=0`).
+- **Alternatives considered:** Session-scoped loopback server (teardown was the poll, not the server start; shared routes and request lists risk leaking between tests); a keep-alive DuckDB connection per test database to reuse its instance (about 15 ms per open, but it breaks `read_only` opens and file removal in `remove` tests); pytest-xdist (ruled out: memory).
+- **Tradeoff accepted:** Tests run DuckDB with one thread while users get the default. Two test-only timings (slow response, node flag) differ from before. The suite is near 29 s on this laptop and moves with background load (a busy browser added 10+ s).
+- **Source:** `made-now`
+
 ### 2026-12-05 — Quick tests by default, TUI tests behind a marker
 - **Decision:** `tests/conftest.py` marks every test in `test_tui.py` and `test_tui_simple.py` as `tui` (by file name); pyproject registers the marker and sets `addopts = '-m "not tui"'`. CI runs `pytest -q -m ""`, which replaces the filter and selects all 437. `test_errors_during_run_never_show_a_query_key` uses `max_retries=0` (it waited out about 6 s of retry backoff).
 - **Why:** The full suite takes many minutes; the TUI tests are the slow, memory-heavy part and are rarely what a local edit needs.

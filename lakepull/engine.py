@@ -517,12 +517,14 @@ def show_api(cfg: Config, name: str, probe_fn=probe.probe) -> ShowResult:
 # ---------- data / query / export ----------
 
 
-def _require_table(cfg: Config, name: str) -> None:
+def _require_table(cfg: Config, name: str) -> load.TableInfo:
     check_name(name)
     if not apis.exists(name) and name not in BUILTIN:
         apis.load(name)  # raises: no saved API named ...
-    if load.inspect(cfg.db_path, name) is None:
+    info = load.inspect(cfg.db_path, name)
+    if info is None:
         raise LakepullError(f"API {name!r} has no data yet. Run `lakepull run {name}` first.")
+    return info
 
 
 @dataclass
@@ -534,21 +536,20 @@ class Rows:
     hidden: list[str] = field(default_factory=list)  # columns left out of `columns` on purpose
 
 
-def _order_by(cfg: Config, name: str) -> str:
+def _order_by(info: load.TableInfo) -> str:
     """Oldest load first, then by key: the same order every time."""
-    info = load.inspect(cfg.db_path, name)
     cols = [c for c in ("ingested_at", *info.keys) if c in info.columns]
     return " ORDER BY " + ", ".join(schema.ident(c) for c in cols) if cols else ""
 
 
 def get_rows(cfg: Config, name: str, limit: int = 10, all_columns: bool = False) -> Rows:
     """The first rows of a table. `record_hash` (lakepull's own bookkeeping column) is left out unless `all_columns`."""
-    _require_table(cfg, name)
+    info = _require_table(cfg, name)
     con = duckdb.connect(str(cfg.db_path), read_only=True)
     try:
         tbl = schema.ident(name)
-        hide = not all_columns and schema.HASH_COLUMN in load.inspect(cfg.db_path, name).columns
-        cur = con.execute(f"SELECT *{f' EXCLUDE ({schema.ident(schema.HASH_COLUMN)})' if hide else ''} FROM {tbl}{_order_by(cfg, name)} LIMIT ?", [limit])
+        hide = not all_columns and schema.HASH_COLUMN in info.columns
+        cur = con.execute(f"SELECT *{f' EXCLUDE ({schema.ident(schema.HASH_COLUMN)})' if hide else ''} FROM {tbl}{_order_by(info)} LIMIT ?", [limit])
         cols = [d[0] for d in cur.description]
         rows = cur.fetchall()
         total = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
@@ -616,7 +617,7 @@ class ExportResult:
 
 
 def export_api(cfg: Config, name: str, fmt: str, path: Path | None = None) -> ExportResult:
-    _require_table(cfg, name)
+    info = _require_table(cfg, name)
     if fmt not in EXPORT_FORMATS:
         raise LakepullError(f"unknown export format {fmt!r}. Use one of: {', '.join(EXPORT_FORMATS)}.")
     ext = f"{name}.{fmt}"
@@ -627,7 +628,7 @@ def export_api(cfg: Config, name: str, fmt: str, path: Path | None = None) -> Ex
         if path.exists():
             raise LakepullError(f"API {name!r}: {path} already exists and lakepull will not overwrite it. Give a different path, or delete that file first.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    order = _order_by(cfg, name)
+    order = _order_by(info)
     con = duckdb.connect(str(cfg.db_path), read_only=True)
     try:
         tbl = schema.ident(name)
@@ -655,10 +656,12 @@ class Footprint:
 def footprint(cfg: Config, name: str) -> Footprint:
     check_name(name)
     rows = None
-    if load.inspect(cfg.db_path, name):
+    if cfg.db_path.is_file():
         con = duckdb.connect(str(cfg.db_path), read_only=True)
         try:
             rows = con.execute(f"SELECT count(*) FROM {schema.ident(name)}").fetchone()[0]
+        except duckdb.CatalogException:  # no such table
+            pass
         finally:
             con.close()
     lake, reports = cfg.lake_dir / name, cfg.data_dir / "reports" / name

@@ -50,6 +50,20 @@ def isolated_dirs(tmp_path, monkeypatch):
     assert tmp_path in config.default_data_dir().parents
 
 
+@pytest.fixture(autouse=True)
+def one_duckdb_thread(monkeypatch):
+    """Every DuckDB connection starts a thread per core; small test tables gain nothing from them."""
+    import duckdb
+
+    real = duckdb.connect
+
+    def connect(*args, **kw):
+        kw["config"] = {"threads": 1, **kw.get("config", {})}
+        return real(*args, **kw)
+
+    monkeypatch.setattr(duckdb, "connect", connect)
+
+
 @pytest.fixture
 def cfg_ready(isolated_dirs):
     config.init()
@@ -112,7 +126,7 @@ class Site:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True).start()
 
     def url(self, path="/items"):
         return self.base + path
