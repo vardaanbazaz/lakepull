@@ -108,7 +108,7 @@ def _check_match(name: str, match: list[str], fields: list[dict]) -> list[str]:
     return out
 
 
-def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False, key: keys.Key | None = None, match: list[str] | None = None, dates: str = "") -> SaveResult:
+def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = (), pages: int = 2, probe_fn=probe.probe, replace: bool = False, key: keys.Key | None = None, match: list[str] | None = None, dates: str = "", place: keys.Placement | None = None) -> SaveResult:
     check_name(name)
     old_dates = apis.load(name).dates if replace and apis.exists(name) else ""
     if apis.exists(name) and not replace:
@@ -149,8 +149,9 @@ def save_api(cfg: Config, name: str, url: str, headers: list[tuple[str, str]] = 
         dates=dates,
         auth={"needed": result.auth.get("needed", "no"), "header_names": secret_headers, "query_params": secret_params},
     )
-    if key:
-        api.auth.update(needed="yes", key_in=key.placement.text, key_prefix=key.placement.prefix)
+    if key or place:  # `place`: the TUI already found where the key goes (and stored it) while probing this address
+        where = key.placement if key else place
+        api.auth.update(needed="yes", key_in=where.text, key_prefix=where.prefix)
     notes = _replace_notes(cfg, api, old_dates) if replace else []
     path = apis.write(api)
     report_path = report.save_markdown(cfg.data_dir, result, subdir=name)
@@ -590,11 +591,21 @@ def _tables_used(con, sql: str, known: set[str]) -> list[str]:
     return sorted(found & known)  # a CTE name is not a table
 
 
-def run_query(cfg: Config, sql: str) -> QueryResult:
+def _check_select(con, sql: str) -> None:
+    """Refuse anything but one SELECT. DuckDB's own parser decides: it can only turn a SELECT into JSON. A typo is a parser error and is left to run (it fails with DuckDB's words)."""
+    tree = json.loads(con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0])
+    if tree.get("error") and tree.get("error_type") != "parser":
+        raise LakepullError("only questions that start with SELECT can be asked here: this one would change something. Nothing was run.")
+
+
+def run_query(cfg: Config, sql: str, select_only: bool = False) -> QueryResult:
+    """Run SQL on a read-only connection. `select_only` (the TUI) also allows one SELECT only and no file access (no read_csv, no COPY)."""
     if not cfg.db_path.is_file():
         raise LakepullError(f"no database yet at {cfg.db_path}. Save an API with `lakepull save <name> <url>` and run it with `lakepull run <name>` first.")
-    con = duckdb.connect(str(cfg.db_path), read_only=True)
+    con = duckdb.connect(str(cfg.db_path), read_only=True, **({"config": {"enable_external_access": False}} if select_only else {}))
     try:
+        if select_only:
+            _check_select(con, sql)
         known = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'").fetchall()}
         tables = _tables_used(con, sql, known)
         cur = con.execute(sql)
@@ -606,6 +617,23 @@ def run_query(cfg: Config, sql: str) -> QueryResult:
         raise LakepullError(f"query failed: {err}") from err
     finally:
         con.close()
+
+
+@dataclass
+class TableColumns:
+    text: list[str]
+    number: list[str]
+    every: list[str]  # all the columns a person sees (lakepull's record_hash is left out)
+
+
+def table_columns(cfg: Config, name: str) -> TableColumns:
+    """The columns of an API's table by kind, for the ready-made questions."""
+    shown = {c: t for c, t in _require_table(cfg, name).columns.items() if c != schema.HASH_COLUMN}
+    return TableColumns(
+        [c for c, t in shown.items() if t.upper().startswith("VARCHAR")],
+        [c for c, t in shown.items() if schema.kind(t) in ("int", "float")],
+        list(shown),
+    )
 
 
 @dataclass
@@ -827,13 +855,14 @@ def url_host(url: str) -> str:
     return keys.host_of(url.strip())
 
 
-def probe_view(cfg: Config, url: str, name: str | None = None, probe_fn=probe.probe) -> ReportView:
-    """Probe an address (or a saved API, by `name`, with its saved headers and stored key) and save the report like `probe` / `save` do."""
-    headers, key = [], None
+def probe_view(cfg: Config, url: str, name: str | None = None, probe_fn=probe.probe, key: keys.Key | None = None) -> ReportView:
+    """Probe an address (or a saved API, by `name`, with its saved headers and stored key) and save the report like `probe` / `save` do.
+    `key` (add_key) is used instead of a stored one."""
+    headers = []
     if name:
         api = apis.load(name)
         url, headers = api.url, list(api.headers.items())
-        found = keys.get(name, keys.host_of(api.url))
+        found = None if key else keys.get(name, keys.host_of(api.url))
         if found and api.key_placement:
             key = keys.Key(api.key_placement, found.value, keys.env_var(name))
     result = probe_fn(url.strip(), headers, 2, **({"key": key} if key else {}))
@@ -841,11 +870,42 @@ def probe_view(cfg: Config, url: str, name: str | None = None, probe_fn=probe.pr
     problem = ""
     if result.outcome == "auth":
         problem = (
-            f"This API needs a key. For now, run `lakepull key set {name}` in a terminal, then press r."
+            f"This API needs a key. Press Add a key, or run `lakepull key set {name}` in a terminal, then press r."
             if name
-            else f"This API needs a key. For now, run `lakepull save <name> {url.strip()}` in a terminal: it asks for the key and finds where it goes. Entering a key here comes later."
+            else f"This API needs a key. Press Add a key, or run `lakepull save <name> {url.strip()}` in a terminal: it asks for the key and finds where it goes."
         )
     return ReportView(report.to_markdown(result), problem, result)
+
+
+@dataclass
+class AddKeyResult:
+    view: ReportView  # the probe made with the new key
+    stored: keys.Stored
+    place: keys.Placement
+    host: str
+
+
+def add_key(cfg: Config, value: str, name: str | None = None, url: str = "", probe_fn=probe.probe, locate_fn=keys.locate) -> AddKeyResult:
+    """The TUI's Add a key: for a saved API (`name`) or the address being tried (`url`). Finds where the key goes if nobody knows, probes with it,
+    and only when the server accepts it keeps it (keychain, shared by host, like `lakepull key set`). The key is never returned, printed or written to a file."""
+    value = keys.clean_value(value)
+    if name:
+        api = apis.load(name)
+        url, headers, known = api.url, list(api.headers.items()), api.key_placement
+        place = known or _guess_placement(api)
+    else:
+        headers, known, place = [], None, None
+    host = keys.host_of(url)
+    if place is None:
+        place = locate_fn(value, url, headers).placement
+    view = probe_view(cfg, url, name, probe_fn, keys.Key(place, value, keys.env_var(host)))
+    if view.result.outcome == "auth":
+        raise LakepullError("The server did not accept that key. Check that you copied all of it, then try again. Nothing was saved.")
+    if name:
+        stored = set_key(name, value, None if known else place.text, locate_fn).stored
+    else:
+        stored = keys.store(host, value)
+    return AddKeyResult(view, stored, place, host)
 
 
 def saved_report(cfg: Config, name: str) -> str | None:

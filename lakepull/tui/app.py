@@ -13,11 +13,12 @@ from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.theme import Theme
-from textual.widgets import Button, ContentSwitcher, DataTable, Input, Label, ListItem, ListView, Markdown, RadioButton, RadioSet, SelectionList, Static, TabbedContent, TabPane
+from textual.widgets import Button, ContentSwitcher, DataTable, Input, Label, ListItem, ListView, Markdown, RadioButton, RadioSet, Select, SelectionList, Static, TabbedContent, TabPane
 
-from lakepull import config, engine
+from lakepull import ask, config, engine, keys
 from lakepull.config import Config, Settings
 from lakepull.errors import LakepullError
+from lakepull.redact import scrub
 from lakepull.text import plural
 from lakepull.tui import simple
 from lakepull.tui.simple import ago  # noqa: F401 - the tests import it from here
@@ -25,10 +26,10 @@ from lakepull.tui.simple import ago  # noqa: F401 - the tests import it from her
 EXAMPLE_URL = "https://api.postalpincode.in/pincode/110001"  # needs no key
 MAX_ROWS = 50
 MAX_COLS = 6  # the Data tab shows at most this many columns at once
-TABS = {"developer": ["report", "data", "query", "snippets"], "simple": ["report", "data", "snippets"]}  # key 1, 2, ... open these tabs
+TABS = ["report", "data", "query", "snippets"]  # key 1, 2, 3, 4 open these tabs, in both modes
 LABELS = {
     "developer": {"report": "1 Report", "data": "2 Data", "query": "3 Query", "snippets": "4 Snippets"},
-    "simple": {"report": "1 Overview", "data": "2 Data", "snippets": "3 Code"},
+    "simple": {"report": "1 Overview", "data": "2 Data", "query": "3 Ask", "snippets": "4 Code"},
 }
 HOME_ITEM = "@home"  # the sidebar's Home entry; cannot be an API name
 LANG_NAMES = {"python": "Python", "javascript": "JavaScript", "curl": "curl"}
@@ -61,10 +62,11 @@ HELP = """\
 Home
   Enter        open what is in the box: an address is probed, a saved name opens
   Up / Down    in the box: pick a saved name that matches what you typed
+               (Up with an empty box goes to the cards; Down from the last cards comes back)
   arrow keys   on a card: move between the cards and their buttons
   Esc          leave the box (then q quits and / comes back to it)
 Workspace
-  1 2 3 4      the tabs from left to right (Simple mode has 3)
+  1 2 3 4      the tabs from left to right
   r            check again
   Esc          back to the sidebar; Esc again goes Home
   h            Home
@@ -72,6 +74,8 @@ Data tab
   Up / Down    move between rows; Enter shows the whole row
   Left / Right show the next or the previous column
   c            choose which columns to show
+Query tab
+  Enter        in the SQL box (Developer mode): run it. Only SELECT works.
 Everywhere
   arrow keys   on a button: move to the next button or row; Enter presses it
   PgUp PgDn    scroll long pages (also Home / End and the mouse wheel)
@@ -134,6 +138,9 @@ class HomeInput(Input):
         return [n for n in names if text in n] if text and not text.startswith("http") else []
 
     def action_suggest(self, step: int) -> None:
+        if step < 0 and not self.value.strip() and not self._matches:  # nothing to walk through: go up to the cards
+            self.app.focus_last_card()
+            return
         if not self._matches:  # a new walk starts from what the user typed
             self._matches = self.matching(self.value) if self.value.strip() else [a.name for a in self.app.apis]
             self._at = -1 if step > 0 else 0
@@ -348,6 +355,111 @@ class SaveDialog(ModalScreen):
             self.dismiss(None)
 
 
+class KeyDialog(ModalScreen):
+    """Add a key: what a key is, a hidden box, Save key / Cancel. The key goes straight to app.add_key and is never shown or kept here."""
+
+    BINDINGS = [Binding("escape", "dismiss", show=False)]
+
+    def __init__(self, host: str, keychain: bool):
+        super().__init__()
+        self.host, self.keychain = host, keychain
+        self.working = False
+
+    def compose(self) -> ComposeResult:
+        var = keys.env_var(self.host)
+        site = self.host or "the API's website"
+        with VerticalScroll(classes="window"):
+            yield Static("Add a key", classes="title", markup=False)
+            yield Static("A key is a private password that an API gives you, so it knows who is asking.", classes="para", markup=False)
+            yield Static(f"Most APIs give one for free when you sign up on their website. Look for \"API\", \"Developers\" or \"Get a key\" on {site}.", classes="para", markup=False)
+            if self.keychain:
+                yield Static(f"lakepull keeps it in your computer's keychain, for every API on {self.host}. It is never shown or written to a file.", classes="dim para", markup=False)
+            else:
+                yield Static(
+                    f"This computer has no keychain, so lakepull cannot keep a key. It can still try the key once. To use it every time, set the environment variable {var} before you start lakepull, for example: export {var}=your-key",
+                    classes="dim para",
+                    markup=False,
+                )
+            yield Input(password=True, placeholder="Paste the key here", id="key_value")
+            yield Static("", id="key_wait", classes="dim", markup=False)
+            yield Static("", id="key_err", markup=False)
+            with Horizontal(classes="row", id="key_buttons"):
+                yield Btn("Save key" if self.keychain else "Use key once", id="key_ok", variant="primary")
+                yield Btn("Cancel", id="key_cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#key_value", Input).focus()
+
+    async def try_save(self) -> None:
+        if self.working:
+            return
+        box = self.query_one("#key_value", Input)
+        self.working = True
+        self.query_one("#key_err", Static).update("")
+        self.query_one("#key_wait", Static).update("Checking the key with the server ...")
+        problem = await self.app.add_key(box.value)
+        self.working = False
+        self.query_one("#key_wait", Static).update("")
+        if problem:
+            self.query_one("#key_err", Static).update(problem)
+        else:
+            box.value = ""
+            self.dismiss(True)
+
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        await self.try_save()
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "key_ok":
+            await self.try_save()
+        else:
+            self.dismiss(False)
+
+
+class AskDialog(ModalScreen):
+    """The few choices a ready-made question needs: one or two columns from a list, and sometimes some text. Returns ([chosen columns], text) or None."""
+
+    BINDINGS = [Binding("escape", "dismiss", show=False)]
+
+    def __init__(self, title: str, picks: list[tuple[str, list[str]]], text_label: str = ""):
+        super().__init__()
+        self.title_text, self.picks, self.text_label = title, picks, text_label
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="window"):
+            yield Static(self.title_text, classes="title", markup=False)
+            for i, (label, options) in enumerate(self.picks):
+                yield Static(label, markup=False)
+                yield Select([(o, o) for o in options], allow_blank=False, id=f"pick{i}")
+            if self.text_label:
+                yield Static(self.text_label, markup=False)
+                yield Input(id="ask_text")
+            yield Static("", id="ask_err", markup=False)
+            with Horizontal(classes="row", id="ask_buttons"):
+                yield Btn("Ask", id="ask_ok", variant="primary")
+                yield Btn("Cancel", id="ask_cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#pick0" if self.picks else "#ask_text").focus()
+
+    def go(self) -> None:
+        text = self.query_one("#ask_text", Input).value.strip() if self.text_label else ""
+        if self.text_label and not text:
+            self.query_one("#ask_err", Static).update("Type what to look for.")
+            return
+        self.dismiss(([self.query_one(f"#pick{i}", Select).value for i in range(len(self.picks))], text))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.go()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.go() if event.button.id == "ask_ok" else self.dismiss(None)
+
+
 class RecordDialog(ModalScreen):
     """One row of the Data tab as a "field: value" list. Esc closes."""
 
@@ -521,7 +633,21 @@ class LakepullApp(App):
     #buttons.wide { grid-size: 4; }
     #buttons Button { width: auto; }
     #preview { margin: 1 1 0 1; height: 6; }
-    #b_back { margin: 0 1 1 1; }
+    #b_back, #b_key_dev { margin: 0 1 1 1; }
+    #key_wait, #key_err, #ask_err { height: auto; }
+    .para { margin-bottom: 1; }
+    #key_buttons, #ask_buttons { margin-top: 1; }
+    #key_err, #ask_err { color: $error; }
+    #export_row { height: auto; padding: 0 1; }
+    #export_note { padding: 0 1; height: auto; color: $success; }
+    #q_pane { height: 1fr; }
+    #q_intro, #q_said, #q_err { padding: 0 1; height: auto; }
+    #q_err { color: $error; }
+    #q_box { margin: 0 1; }
+    #q_presets { layout: grid; grid-size: 2; grid-gutter: 0 1; height: auto; padding: 1 1 1 1; }
+    #q_presets.wide { grid-size: 3; }
+    #q_presets Button { width: auto; }
+    #q_table { height: 1fr; }
     #langs { height: auto; padding: 0 1; }
     #code, #code_note { padding: 0 1; height: auto; }
     #code_note { color: $text-muted; margin-top: 1; }
@@ -565,6 +691,8 @@ class LakepullApp(App):
         self.busy = False
         self.full_report = False  # Simple mode showing the developer report for this one API
         self.rows: engine.Rows | None = None
+        self.cols: engine.TableColumns | None = None  # the open API's columns by kind (None: no data yet)
+        self.key_place: keys.Placement | None = None  # where the key goes, found by Add a key on an address that is not saved yet
         self.chosen: list[str] = []  # Data tab: the columns picked with c (empty = all)
         self.col_at = 0  # Data tab: the first column shown (Left / Right move it)
         self._ticket = 0
@@ -596,6 +724,7 @@ class LakepullApp(App):
                                 yield Static("", id="verdict", classes="verdict", markup=False)
                                 yield Static("", id="ov_text", markup=False)
                                 with Vertical(id="buttons"):
+                                    yield Btn("Add a key", id="b_key", variant="primary")
                                     yield Btn("Save this API", id="b_save", variant="primary")
                                     yield Btn("Load data now", id="b_load", variant="primary")
                                     yield Btn("See the data", id="b_see")
@@ -607,13 +736,29 @@ class LakepullApp(App):
                                 yield Static("", id="ov_warn", markup=False)
                                 yield Static("", id="ov_checked", markup=False)
                             with Vertical(id="full"):
+                                yield Btn("Add a key", id="b_key_dev", variant="primary")
                                 yield Btn("Back to the simple view", id="b_back")
                                 yield Markdown("", id="report_text")
                     with TabPane("2 Data", id="data"):
+                        with Horizontal(id="export_row"):
+                            yield Btn("Save as CSV", id="x_csv")
+                            yield Btn("Save as JSON", id="x_json")
+                        yield Static("", id="export_note", markup=False)
                         yield Static("", id="rowcount", markup=False)
                         yield DataView(id="table")
                     with TabPane("3 Query", id="query"):
-                        yield Static("Coming soon", classes="soon", markup=False)
+                        with Vertical(id="q_pane"):
+                            yield Static("", id="q_intro", markup=False)
+                            yield Input(placeholder="SELECT ...   (press Enter to run it)", id="q_box", select_on_focus=False)
+                            with Vertical(id="q_presets"):
+                                yield Btn("How many rows", id="p_count")
+                                yield Btn("Newest 20 rows", id="p_new")
+                                yield Btn("Count by ...", id="p_by")
+                                yield Btn("Average / low / high", id="p_avg")
+                                yield Btn("Find rows with ...", id="p_find")
+                            yield Static("", id="q_said", markup=False)
+                            yield Static("", id="q_err", markup=False)
+                            yield DataTable(id="q_table")
                     with TabPane("4 Snippets", id="snippets"):
                         with VerticalScroll(id="code_scroll"):
                             with Horizontal(id="langs"):
@@ -631,6 +776,7 @@ class LakepullApp(App):
         self.register_theme(THEME)
         self.theme = "lakepull"
         self.query_one("#table", DataTable).cursor_type = "row"
+        self.query_one("#q_table", DataTable).cursor_type = "row"
         self.fit_width(self.size.width)
         self.refresh_view()
         self.go_home()
@@ -646,6 +792,7 @@ class LakepullApp(App):
 
     def fit_width(self, width: int) -> None:
         self.query_one("#buttons").set_class(width >= 100, "wide")
+        self.query_one("#q_presets").set_class(width >= 100, "wide")
         cards = self.query_one("#cards")
         cards.set_class(100 <= width < 140, "cols2")
         cards.set_class(width >= 140, "cols3")
@@ -685,11 +832,18 @@ class LakepullApp(App):
 
     def set_data(self, rows: engine.Rows | None, message: str = "") -> None:
         self.rows, self.chosen, self.col_at = rows, [], 0
+        self.query_one("#export_row").display = bool(rows)
+        self.set_export_note("")
         if rows:
             self.render_table()
         else:
             self.query_one("#table", DataTable).clear(columns=True)
             self.query_one("#rowcount", Static).update(message)
+
+    def set_export_note(self, text: str) -> None:
+        note = self.query_one("#export_note", Static)
+        note.update(text)
+        note.display = bool(text)
 
     def render_table(self, keep_row: int = 0) -> None:
         """The Data tab: from the chosen columns (all when none were chosen), at most MAX_COLS that fit, starting at col_at."""
@@ -730,22 +884,23 @@ class LakepullApp(App):
     # ---------- what the workspace shows (one place, so a mode change can redraw without probing again) ----------
 
     def tab_order(self) -> list[str]:
-        return TABS[self.settings.mode]
+        return TABS
 
     def refresh_view(self) -> None:
         simple_mode = self.simple
         tabs = self.query_one("#tabs", TabbedContent)
-        if simple_mode and tabs.active == "query":
-            tabs.active = "report"
         for tab_id, label in LABELS[self.settings.mode].items():
             tabs.get_tab(tab_id).label = label
-        (tabs.hide_tab if simple_mode else tabs.show_tab)("query")
+        needs_key = bool(self.result and not self.result.ok and self.result.outcome == "auth")
+        for button_id in ("b_key", "b_key_dev"):
+            self.query_one(f"#{button_id}").display = needs_key
         self.query_one("#overview").display = simple_mode and not self.full_report and not self.busy
         self.query_one("#full").display = not simple_mode or self.full_report
         self.query_one("#b_back").display = simple_mode
         if simple_mode:
             self.render_overview()
         self.render_code()
+        self.render_query()
         self.refresh_next()
 
     def saved_rows(self) -> int:
@@ -760,7 +915,7 @@ class LakepullApp(App):
         elif self.simple:
             self.set_next("Next: press Back to the simple view to see the summary again." if self.full_report else simple.next_step(self.result, bool(self.current), self.saved_rows() > 0))
         else:
-            self.set_next("Next: press 2 to see the data, 4 for code, or r to probe again." if self.current else "Next: press r to probe again, or h to go Home.")
+            self.set_next("Next: press 2 to see the data, 3 to query it, 4 for code, or r to probe again." if self.current else "Next: press r to probe again, or h to go Home.")
 
     def render_overview(self) -> None:
         q = self.query_one
@@ -805,6 +960,81 @@ class LakepullApp(App):
         else:
             q("#code").update("")
             q("#code_note").update("No code yet. Check an API first: paste its address on Home, or press r when one is open.")
+
+    def render_query(self) -> None:
+        """The Query tab: Simple = ready-made questions that run at once; Developer = the SQL box, and the same questions fill it."""
+        q = self.query_one
+        q("#q_box").display = not self.simple
+        q("#q_presets").display = self.cols is not None
+        if self.cols is None:
+            q("#q_intro").update("Open a saved API that has data, and you can ask questions about it here." if self.simple else "Type a SELECT. Press Enter to run it. Only SELECT works: nothing here can change your data.")
+        else:
+            q("#q_intro").update(
+                f"Pick a question to ask about {self.current}. The answer comes as a table." if self.simple else f"Type a SELECT and press Enter, or pick a question to fill the box with its SQL. The table is called {self.current}."
+            )
+
+    def clear_query(self) -> None:
+        q = self.query_one
+        q("#q_said").update("")
+        q("#q_err").update("")
+        q("#q_table", DataTable).clear(columns=True)
+
+    def preset(self, which: str) -> None:
+        cols, table = self.cols, self.current
+        err = self.query_one("#q_err", Static)
+        err.update("")
+        if not cols or not table:
+            return
+        if which == "p_count":
+            self.use_sql(*ask.how_many(table))
+        elif which == "p_new":
+            self.use_sql(*ask.newest(table, cols.every))
+        elif which == "p_by":
+            if not cols.text:
+                err.update("This table has no text columns to count by.")
+                return
+            self.push_screen(AskDialog("Count the rows by which column?", [("Column", cols.text)]), lambda a: a and self.use_sql(*ask.count_by(table, a[0][0])))
+        elif which == "p_avg":
+            if not cols.text or not cols.number:
+                err.update("This needs one column of numbers and one of text, and this table does not have both.")
+                return
+            self.push_screen(
+                AskDialog("Average, lowest and highest", [("Number column", cols.number), ("For each (text column)", cols.text)]),
+                lambda a: a and self.use_sql(*ask.average_by(table, a[0][0], a[0][1])),
+            )
+        elif which == "p_find":
+            self.push_screen(AskDialog("Find rows", [("In which column", cols.every)], "That contains this text"), lambda a: a and self.use_sql(*ask.find(table, a[0][0], a[1], cols.every)))
+
+    def use_sql(self, sql: str, said: str) -> None:
+        """Simple: run it. Developer: put it in the box for the user to read, change and run."""
+        if self.simple:
+            self.run_sql(sql, said)
+            return
+        box = self.query_one("#q_box", Input)
+        box.value = sql
+        box.cursor_position = len(sql)
+        box.focus()
+        self.query_one("#q_said").update(f"The box now holds {said} Press Enter to run it.")
+
+    @work(exclusive=True, group="query")
+    async def run_sql(self, sql: str, said: str = "") -> None:
+        q = self.query_one
+        self.clear_query()
+        if not sql.strip():
+            q("#q_err").update("Type a SELECT first.")
+            return
+        q("#q_said").update("Running ...")
+        try:
+            res = await self.db(engine.run_query, self.cfg, sql, True)
+        except Exception as err:  # noqa: BLE001 - the tab shows the engine's sentence, not a traceback
+            q("#q_said").update("")
+            q("#q_err").update(_plain(err))
+            return
+        table = q("#q_table", DataTable)
+        table.add_columns(*(res.columns or ["(no result)"]))
+        table.add_rows([[_cell(v) for v in row] for row in res.rows])
+        more = f", the first {len(res.rows)} are shown: add a LIMIT" if res.truncated else ""
+        q("#q_said").update((f"You asked: {said}  ·  " if said else "") + plural(len(res.rows), "row") + more)
 
     # ---------- Home ----------
 
@@ -896,12 +1126,20 @@ class LakepullApp(App):
     def try_example(self) -> None:
         self.enter_workspace(None, EXAMPLE_URL)
 
+    def focus_last_card(self) -> None:
+        """Up from an empty box: the first button of the last row of cards (or the empty card's button)."""
+        buttons = list(self.query("#cards .c_open")) or list(self.query("#cards Button"))
+        if buttons:
+            row = max(b.region.y for b in buttons)
+            min((b for b in buttons if b.region.y == row), key=lambda b: b.region.x).focus()
+
     @work(exclusive=True, group="enter")
     async def enter_workspace(self, name: str | None, url: str | None) -> None:
         self.mode = "workspace"
         self.current, self.tried = name, url
-        self.result, self.note, self.full_report = None, "", False
+        self.result, self.note, self.full_report, self.key_place = None, "", False, None
         self.query_one("#hint", Static).update("")
+        self.clear_query()
         self.query_one("#switch", ContentSwitcher).current = "workspace"
         self.query_one("#tabs", TabbedContent).active = "report"
         await self.fill_sidebar(name)
@@ -1023,8 +1261,8 @@ class LakepullApp(App):
     def action_tab(self, n: int) -> None:
         tab = self.tab_order()[n - 1]
         self.query_one("#tabs", TabbedContent).active = tab
-        target = {"report": "#report_scroll", "data": "#table", "snippets": "#code_scroll"}.get(tab)
-        if target:
+        target = {"report": "#report_scroll", "data": "#table", "snippets": "#code_scroll", "query": "#p_count"}.get(tab)  # not the SQL box: it would swallow the number keys.get(tab)
+        if target and self.query_one(target).display:
             self.query_one(target).focus()
 
     def action_refresh(self) -> None:
@@ -1052,6 +1290,8 @@ class LakepullApp(App):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "box":
             self.submit_home(event.value)
+        elif event.input.id == "q_box":
+            self.run_sql(event.value)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         which = event.button.id or ""
@@ -1063,6 +1303,12 @@ class LakepullApp(App):
             self.enter_workspace(event.button.name, None)
         elif event.button.has_class("c_refresh"):
             self.refresh_card(event.button.name)
+        elif which in ("b_key", "b_key_dev"):
+            self.ask_for_key()
+        elif which in ("x_csv", "x_json"):
+            self.export_data(which.removeprefix("x_"))
+        elif which.startswith("p_"):
+            self.preset(which)
         elif which == "b_save":
             self.push_screen(SaveDialog(engine.suggest_name(self.tried or "")), self.after_save)
         elif which == "b_load":
@@ -1090,7 +1336,7 @@ class LakepullApp(App):
             self.bar_for_api(name)
         else:
             self.set_bar(f"trying {engine.url_host(url)}", "not saved")
-        self.busy, self.result, self.note, self.problem = True, None, "", ""
+        self.busy, self.result, self.note, self.problem, self.key_place = True, None, "", "", None
         self.set_status(f"{'Checking' if self.simple else 'Probing'} {shown} ...")
         await self.set_report("")
         self.refresh_view()
@@ -1114,7 +1360,7 @@ class LakepullApp(App):
         ticket = self._ticket = self._ticket + 1
         self.key_text = ""
         self.bar_for_api(name)
-        self.busy, self.result, self.note, self.problem, self.full_report = True, None, note, "", False
+        self.busy, self.result, self.note, self.problem, self.full_report, self.cols = True, None, note, "", False, None
         self.set_status("Fetching ...")
         self.set_data(None, "Fetching ...")
         await self.set_report("")
@@ -1132,12 +1378,17 @@ class LakepullApp(App):
         except Exception as err:  # noqa: BLE001
             rows, data_problem = None, _plain(err)
         try:
+            cols = await self.db(engine.table_columns, self.cfg, name)
+        except Exception:  # noqa: BLE001 - no table yet: the Query tab says so
+            cols = None
+        try:
             key_text = await asyncio.to_thread(engine.key_state, name)
         except Exception:  # noqa: BLE001 - the key line is a convenience
             key_text = "key unknown"
         if ticket != self._ticket:
             return
-        self.busy, self.result, self.key_text = False, saved_probe, key_text
+        self.busy, self.result, self.key_text, self.cols = False, saved_probe, key_text, cols
+        self.clear_query()
         self.bar_for_api(name)
         self.set_status("" if self.simple and not report_problem.startswith("Something") else report_problem)
         await self.set_report(text or "")
@@ -1146,13 +1397,14 @@ class LakepullApp(App):
 
     async def save_named(self, name: str, result=None, url: str | None = None) -> str:
         """Called by the Save dialog (the probe on screen) and the welcome (its example). Returns a plain sentence when the save did not happen, "" when it did."""
+        place = None if result else self.key_place  # the example in the welcome window has no key
         result, url = (result, url) if result else (self.result, self.tried)
         if not name:
             return "Type a name first."
         if name in {a.name for a in self.apis}:
             return "You already have an API with that name. Pick another name."
         try:
-            await self.db(engine.save_api, self.cfg, name, url or "", probe_fn=lambda *a, **k: result)  # the probe the user is looking at, not another request
+            await self.db(engine.save_api, self.cfg, name, url or "", probe_fn=lambda *a, **k: result, place=place)  # the probe the user is looking at, not another request
         except Exception as err:  # noqa: BLE001
             return _plain(err)
         self.apis = await self.db(engine.list_apis, self.cfg)
@@ -1180,6 +1432,7 @@ class LakepullApp(App):
             done = await self.db(engine.run_api, self.cfg, name, quiet=True)
             self.apis = await self.db(engine.list_apis, self.cfg)
             rows = await self.db(engine.get_rows, self.cfg, name, MAX_ROWS)
+            self.cols = await self.db(engine.table_columns, self.cfg, name)
         except Exception as err:  # noqa: BLE001
             self.set_status("")
             self.note = _plain(err)
@@ -1189,3 +1442,59 @@ class LakepullApp(App):
             self.set_data(rows)
             self.bar_for_api(name)
         self.refresh_view()
+
+    # ---------- Add a key, export ----------
+
+    @work(exclusive=True, group="key")
+    async def ask_for_key(self) -> None:
+        host = engine.url_host(self.tried or "") if self.tried else engine.api_host(self.current or "")
+        keychain = (await asyncio.to_thread(keys.backend)).usable  # may talk to the desktop's secret service
+        self.push_screen(KeyDialog(host, keychain))
+
+    async def add_key(self, value: str) -> str:
+        """Called by the Add a key window. Returns a plain sentence when the key did not work, "" when the server accepted it (and it was kept, if a keychain exists).
+        Then the screens show the probe made with the key. The key is only passed on to the engine, never shown or stored here."""
+        if not value.strip():
+            return "Paste the key first."
+        try:
+            done = await asyncio.to_thread(engine.add_key, self.cfg, value, self.current, self.tried or "")
+        except keys.KeyNotAccepted as err:
+            if str(err).startswith("the server refused the key"):
+                return "The server did not accept that key. Check that you copied all of it, then try again. If the API's guide says where the key goes, run `lakepull key set <name> --key-in header:<Name>` in a terminal."
+            return scrub(str(err), value.strip())
+        except Exception as err:  # noqa: BLE001
+            return scrub(_plain(err), value.strip())
+        view = done.view
+        self._ticket += 1
+        self.busy, self.result, self.problem = False, view.result, view.problem
+        self.key_place = None if self.current else done.place
+        if done.stored.where == "keychain":
+            self.note = f"Key saved in your keychain, for every API on {done.host}."
+        else:
+            var = done.stored.env
+            self.note = f"The key worked, but it was not kept: {done.stored.reason}. To use it every time, set the environment variable {var} before you start lakepull."
+        self.set_status("" if self.simple else self.problem or self.note)
+        await self.set_report(view.markdown)
+        if self.current:
+            self.key_text = await asyncio.to_thread(engine.key_state, self.current)
+            self.bar_for_api(self.current)
+        self.refresh_view()
+        return ""
+
+    @work(exclusive=True, group="export")
+    async def export_data(self, fmt: str) -> None:
+        """Data tab: the whole table as CSV or JSON, into ~/Downloads when it exists, else the data folder's exports/."""
+        name = self.current
+        if not name:
+            return
+        downloads = Path.home() / "Downloads"
+        try:
+            if downloads.is_dir():
+                target = next(p for i in range(1, 1000) if not (p := downloads / (f"{name}.{fmt}" if i == 1 else f"{name}-{i}.{fmt}")).exists())
+                done = await self.db(engine.export_api, self.cfg, name, fmt, target)
+            else:
+                done = await self.db(engine.export_api, self.cfg, name, fmt)
+        except Exception as err:  # noqa: BLE001
+            self.set_export_note(_plain(err))
+            return
+        self.set_export_note(f"Saved {plural(done.rows, 'row')} as {fmt.upper()}: {done.path}\nOpen the folder: {done.path.parent}")

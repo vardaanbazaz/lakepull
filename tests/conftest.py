@@ -158,7 +158,7 @@ def item(i, **extra):
     return {"id": i, "name": f" Item {i} ", "address": {"city": f"c{i}", "geo": {"lat": i}}, "tags": ["a", "b"], **extra}
 
 
-TUI_FILES = {"test_tui.py", "test_tui_simple.py"}
+TUI_FILES = {"test_tui.py", "test_tui_simple.py", "test_tui_ask.py"}
 
 
 def pytest_collection_modifyitems(items):

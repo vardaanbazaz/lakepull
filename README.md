@@ -20,8 +20,8 @@ Type `lakepull` with no command in a terminal to open a full-screen view (it fit
 
 The mode is in `~/.config/lakepull/settings.toml` (`mode = "simple"` or `"developer"`, `language = "python" | "javascript" | "curl"`). Press `s` or click **Settings** to change it; the screen changes at once, without asking the API again. A missing or damaged file means Simple and Python.
 
-- **Simple** (the default): plain words only. No status codes, JSON, CORS, content types, field types or timestamps. The tabs are Overview, Data and Code (there is no Query tab).
-- **Developer:** the full report as before, with the tabs Report, Data, Query and Snippets.
+- **Simple** (the default): plain words only. No status codes, JSON, CORS, content types, field types or timestamps. The tabs are Overview, Data, Ask and Code.
+- **Developer:** the full report as before, with the tabs Report, Data, Query and Snippets. Tab 3 is the question tab in both modes (Ask in Simple, Query in Developer) and tab 4 is the code, so the number keys mean the same in both.
 
 ### First launch
 
@@ -42,23 +42,27 @@ Home is a dashboard.
 - **Overview** (Simple): a tick or cross and one plain verdict (works / needs a key / not working); a few sentences (how many items, what they are called, the first 6 field names, whether it sends everything at once or in pages, how fast); a table of the first 5 real records (top-level fields only, up to 6 columns, values cut to 25 characters, "... N more"); warnings (slow, request limit, always-empty fields) only when they apply; "Checked just now / 5 min ago".
   - Buttons for an address you just tried: **Save this API** (asks for a name; it saves the check you are looking at, it does not ask the API again), **Get the code** (opens Code), **Full report** (the developer report for this one API; **Back to the simple view** returns).
   - Buttons for a saved API: **Load data now** (fetches in the background, then "Loaded N rows."), **See the data**, **Get the code**, **Full report**.
+  - **Add a key** appears (in both modes) when an API needs a key, whether you just tried its address or saved it. It opens a window: one sentence on what a key is, a hidden box, **Save key** / **Cancel**. The key goes to the keychain through the same code as `lakepull key set` (one key per host, shared by every saved API on it), lakepull finds where the key goes if nobody knows, and then checks the API again by itself. A key the server does not accept is not kept: the window stays open and says so. If you added the key to an address that is not saved yet, **Save this API** afterwards keeps where it goes (the key stays in the keychain). With no keychain the window says so in plain words, the button reads **Use key once** (the key is tried but not kept) and it explains the environment variable `LAKEPULL_KEY_<HOST>` (for `127.0.0.1`: `LAKEPULL_KEY_127_0_0_1`) to set before starting lakepull. The key is shown only as dots and is never printed, logged or written to a file. lakepull does not know the sign-up page of an API, so the window only says to look for "API", "Developers" or "Get a key" on its website.
 - **Report** (Developer): the verdict, fields and explained terms. A saved API shows its latest saved report ("No report yet, press r to probe" if none).
 - **Data:** the first 50 rows of a saved API's table, `record_hash` hidden, at most 6 columns at a time (fewer when they do not fit), with "N more columns: press c to choose". `c` opens a checklist of the columns; Left / Right show the next or previous column; Enter on a row shows the whole record as a "field: value" list (Esc closes).
-- **Code / Snippets:** copy-paste code (Python, JavaScript or curl; your default language first, buttons switch) for the API on screen. **Query:** "Coming soon" (Developer only).
+- **Code / Snippets:** copy-paste code (Python, JavaScript or curl; your default language first, buttons switch) for the API on screen. 
+- **Export** (Data tab): **Save as CSV** and **Save as JSON** write the whole table (not just the 50 rows on screen) with the same code as `lakepull export`, into `~/Downloads` when it exists (a second export gets `-2`, `-3` ..., never over an old file), otherwise `<data folder>/exports/`. The screen then shows `Saved 5 rows as CSV: <full path>` and `Open the folder: <folder>`.
+- **Ask / Query** (tab 3, a saved API with data): five ready-made questions built from the table's columns: **How many rows**, **Newest 20 rows**, **Count by ...** (pick a text column), **Average / low / high** (pick a number column and a text column), **Find rows with ...** (pick a column, type some text; case does not matter, `%` and `_` are plain characters). In **Simple** mode a question runs at once: a table, and one line under it saying in plain words what was asked ("You asked: how many rows are in cats.  ·  1 row"). In **Developer** mode there is a SQL box (Enter runs it, the result table is below, errors are the engine's own message) and the same buttons fill the box with their SQL instead of running it. Only one `SELECT` is allowed (DuckDB's own parser decides; `DELETE`, `DROP`, `COPY`, `PRAGMA`, `ATTACH`, two statements in one go are refused with "Nothing was run"), the database is opened read-only with file access off (no `read_csv`), and at most 1000 rows are shown. `lakepull query` on the command line is unchanged.
 
 The look: primary buttons are filled with the accent colour, the others have accent bars at the sides; whatever has focus (a button, list item, tab, table row) is bold dark text on a light background, and a focused box gets a light frame. Green means working, yellow needs a key, red not working, everywhere.
 
-Every screen ends with one line saying what to do next ("Next: press Save this API to keep it, ..."), above the bottom line: where you are, its rows, last run, whether its key is stored, then `? help  q quit` (`ctrl+q quit` while the box has focus). Probes, loads and reads run in the background, so the screen never freezes. A key that is needed is not entered here yet: the screen tells you to run `lakepull key set ...` (or `lakepull save ...`) in a terminal. A saved API's overview comes from a `.json` file saved next to each report; an API probed before this version shows "has not been checked yet" until you press `r`.
+Every screen ends with one line saying what to do next ("Next: press Save this API to keep it, ..."), above the bottom line: where you are, its rows, last run, whether its key is stored, then `? help  q quit` (`ctrl+q quit` while the box has focus). Probes, loads and reads run in the background, so the screen never freezes. A saved API's overview comes from a `.json` file saved next to each report; an API probed before this version shows "has not been checked yet" until you press `r`.
 
 | Key | Does |
 | --- | --- |
 | `Enter` (Home) | open what is in the box |
-| `Up` / `Down` (Home) | pick a saved name that matches |
+| `Up` / `Down` (Home) | in the box: pick a saved name that matches. `Up` with an empty box goes to the first button of the last row of cards; `Down` from the last row of cards goes back to the box |
 | `Tab`, `Shift+Tab` | move between the parts of the screen |
 | arrow keys (on a button or card) | move to the button beside it, or the row above / below; `Enter` presses |
 | arrows, `PgUp` / `PgDn`, `Home` / `End`, mouse wheel | scroll the report, code, help and record windows |
 | `Enter` / `c` / `Left` `Right` (Data tab) | whole row / choose columns / next or previous column |
-| `1` `2` `3` (`4`) (workspace) | the tabs, left to right (Simple has 3) |
+| `1` `2` `3` `4` (workspace) | the tabs, left to right |
+| `Enter` (SQL box, Developer) | run the SELECT |
 | `r` (workspace) | check again: the open API, or the last address you tried |
 | `Esc` (workspace) | back to the list; `Esc` again, or `h`, goes Home |
 | `h` (workspace) | Home |

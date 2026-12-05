@@ -436,12 +436,12 @@ def test_mode_switch_changes_the_report_the_tabs_and_the_keys(cfg_ready, site, s
         await type_in_box(app, pilot, site.url("/items"))
         tabs = app.query_one("#tabs")
         labels = lambda: [str(t.label) for t in app.query("Tab") if t.display]  # noqa: E731
-        assert labels() == ["1 Overview", "2 Data", "3 Code"]
+        assert labels() == ["1 Overview", "2 Data", "3 Ask", "4 Code"]
         assert app.query_one("#overview").display and not app.query_one("#full").display
-        await pilot.press("3")  # Code
+        await pilot.press("4")  # Code
         assert tabs.active == "snippets" and "import requests" in text(app, "#code")
         await pilot.press("1")
-        await pilot.press("4")  # nothing: there is no fourth tab in Simple mode
+        await pilot.press("5")  # nothing: there are four tabs
         assert tabs.active == "report"
 
         await pilot.press("escape")
@@ -464,8 +464,7 @@ def test_mode_switch_changes_the_report_the_tabs_and_the_keys(cfg_ready, site, s
         await settle(app, pilot)
         await pilot.press("escape")
         await settle(app, pilot)
-        assert labels() == ["1 Overview", "2 Data", "3 Code"] and app.query_one("#overview").display
-        assert tabs.active != "query"  # the hidden tab is never the shown one
+        assert labels() == ["1 Overview", "2 Data", "3 Ask", "4 Code"] and app.query_one("#overview").display
 
     drive(cfg_ready, script, size, mode="simple")
 
