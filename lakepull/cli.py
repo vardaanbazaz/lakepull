@@ -361,17 +361,14 @@ def cmd_key_test(args) -> int:
 
 
 def cmd_key_remove(args) -> None:
-    api_name, host = engine.key_target(args.name)
-    removed = keys.remove(host)
-    if api_name:
-        removed = keys.remove(api_name) or removed  # an older per-API entry
-    users = [a.name for a in engine.apis_on_host(host)]
-    if removed:
-        print(f"Removed the key of {host} from your system keychain." + (f" {', '.join(users)} no longer {'has' if len(users) == 1 else 'have'} a key." if users else ""))
+    done = engine.remove_key(args.name)
+    users = done.users
+    if done.removed:
+        print(f"Removed the key of {done.host} from your system keychain." + (f" {', '.join(users)} no longer {'has' if len(users) == 1 else 'have'} a key." if users else ""))
     else:
-        print(f"No key of {host} was in the system keychain.")
-    if (found := keys.get(api_name or "", host)) and found.source.startswith("environment"):
-        print(f"The {found.source} is still set in your shell; unset it to stop using that key.")
+        print(f"No key of {done.host} was in the system keychain.")
+    if done.env:
+        print(f"The environment variable {done.env} is still set in your shell; unset it to stop using that key.")
 
 
 def cmd_query(args) -> None:

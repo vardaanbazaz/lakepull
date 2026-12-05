@@ -3,7 +3,9 @@ Network and database work runs in workers."""
 
 import asyncio
 import functools
+import math
 import threading
+from decimal import Decimal
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,7 +15,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, ScrollableContainer, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.theme import Theme
-from textual.widgets import Button, ContentSwitcher, DataTable, Input, Label, ListItem, ListView, Markdown, RadioButton, RadioSet, Select, SelectionList, Static, TabbedContent, TabPane
+from rich.text import Text
+from textual.widgets import Button, ContentSwitcher, DataTable, Input, Label, ListItem, ListView, Markdown, OptionList, RadioButton, RadioSet, SelectionList, Static, TabbedContent, TabPane
 
 from lakepull import ask, config, engine, keys
 from lakepull.config import Config, Settings
@@ -33,8 +36,8 @@ LABELS = {
 }
 HOME_ITEM = "@home"  # the sidebar's Home entry; cannot be an API name
 LANG_NAMES = {"python": "Python", "javascript": "JavaScript", "curl": "curl"}
-NEXT_HOME = "Next: paste an API address in the box and press Enter, or press Try the example."
-NEXT_HOME_SAVED = "Next: press Open on a card, type a saved name, or paste a new address and press Enter."
+NEXT_HOME = "Next: paste an API address and press Enter, or press Try the example."
+NEXT_HOME_SAVED = "Next: press Open on a card, or type a name or an address and press Enter."
 # card status word -> (mark, colour class); the colour classes are the verdict's, so the same state has the same colour everywhere
 STATUS = {"Working": ("✓", "works"), "Not working": ("✗", "broken"), "Needs a key": ("!", "key"), "Not checked": ("!", "unchecked")}
 EMPTY_CARD = (
@@ -43,6 +46,8 @@ EMPTY_CARD = (
 )
 
 ACCENT = "#5eead4"
+# Three shades: the screen, a panel on it (windows, cards, the verdict), and a raised block (secondary buttons, boxes, lists) that shows on both
+# ($raised and friends are set at the top of the style sheet).
 THEME = Theme(
     name="lakepull",
     primary=ACCENT,
@@ -53,39 +58,56 @@ THEME = Theme(
     error="#f07a7a",  # Not working
     background="#13161b",
     surface="#13161b",
-    panel="#13161b",
+    panel="#1c2129",
     foreground="#d6dbe3",
     dark=True,
 )
+NOTHING = "nothing (all rows together)"  # the "Grouped by?" choice that groups nothing
 
-HELP = """\
-Home
-  Enter        open what is in the box: an address is probed, a saved name opens
-  Up / Down    in the box: pick a saved name that matches what you typed
-               (Up with an empty box goes to the cards; Down from the last cards comes back)
-  arrow keys   on a card: move between the cards and their buttons
-  Esc          leave the box (then q quits and / comes back to it)
-Workspace
-  1 2 3 4      the tabs from left to right
-  r            check again
-  Esc          back to the sidebar; Esc again goes Home
-  h            Home
-Data tab
-  Up / Down    move between rows; Enter shows the whole row
-  Left / Right show the next or the previous column
-  c            choose which columns to show
-Query tab
-  Enter        in the SQL box (Developer mode): run it. Only SELECT works.
-Everywhere
-  arrow keys   on a button: move to the next button or row; Enter presses it
-  PgUp PgDn    scroll long pages (also Home / End and the mouse wheel)
-  s            settings (mode, code language)
-  Tab, Shift+Tab   move between the parts of the screen
-  ?  or F1     this help (? types a question mark when the box has text)
-  q            quit (Ctrl+Q works even inside the box)
+HELP = [  # (heading, [(keys, what they do)]): one line each, so the help reads as two columns at 80 columns
+    ("Home", [
+        ("Enter", "open what is in the box: an address or a saved name"),
+        ("Up / Down", "in the box: pick a saved name that matches"),
+        ("Up", "with an empty box: go to the cards"),
+        ("arrow keys", "on the cards: move between them and their buttons"),
+        ("Esc", "leave the box (then q quits and / comes back)"),
+    ]),
+    ("Workspace", [
+        ("1 2 3 4", "the tabs, from left to right"),
+        ("r", "check the API again"),
+        ("Esc", "back to the sidebar; Esc again goes Home"),
+        ("h", "Home"),
+    ]),
+    ("Data tab", [
+        ("Up / Down", "move between rows"),
+        ("Enter", "show the whole row"),
+        ("Left / Right", "show the next or the previous column"),
+        ("c", "choose which columns to show"),
+    ]),
+    ("Ask / Query tab", [
+        ("Enter", "pick a question; in the SQL box, run it"),
+    ]),
+    ("Everywhere", [
+        ("arrow keys", "on a button: move to the next one; Enter presses"),
+        ("PgUp / PgDn", "scroll long pages (also Home, End, the wheel)"),
+        ("Tab", "the next part of the screen (Shift+Tab: back)"),
+        ("s", "settings: mode and code language"),
+        ("? or F1", "this help (? is typed when the box has text)"),
+        ("q", "quit (Ctrl+Q works inside a box too)"),
+    ]),
+]
+KEY_WIDTH = 14
 
-Esc, q or ? closes this help.
-"""
+
+def help_text() -> Text:
+    out = Text()
+    for i, (heading, lines) in enumerate(HELP):
+        out.append(("\n" if i else "") + heading + "\n", style=f"bold {ACCENT}")
+        for key, what in lines:
+            out.append(f"{key:<{KEY_WIDTH}}{what}\n")
+    out.rstrip()
+    return out
+
 
 WELCOME = [
     "lakepull shows you what an API sends back, and keeps a copy of the data on your computer.\n\nAn API is a website address that answers with data instead of a web page.\n\nPress Next to go on, or Skip.",
@@ -104,9 +126,35 @@ def _cell(value) -> str:
     return text if len(text) <= 40 else text[:39] + "…"
 
 
+def _shown(value) -> str:
+    """An answer's cell: numbers with decimals rounded to 2 for reading (the SQL and the data keep every digit)."""
+    return f"{value:.2f}" if isinstance(value, (float, Decimal)) and math.isfinite(value) else _cell(value)
+
+
 def _short(path: Path) -> str:
     text, home = str(path), str(Path.home())
     return "~" + text[len(home):] if text.startswith(home + "/") else text
+
+
+class Line(Static):
+    """A message line that takes no room while it is empty (an empty Static still takes a line, which left double gaps)."""
+
+    def __init__(self, content="", **kw):
+        super().__init__(content, markup=False, **kw)
+        self.set_class(not content, "-empty")
+
+    def update(self, content="", **kw) -> None:
+        super().update(content, **kw)
+        self.set_class(not str(content), "-empty")
+
+
+def fill_table(table: DataTable, cols: list[str], rows: list[list[str]]) -> None:
+    """A small read-only preview: column widths set from the text, so nothing is cut while the table is still being laid out."""
+    table.clear(columns=True)
+    for i, c in enumerate(cols):
+        table.add_column(c, width=max([len(c)] + [len(r[i]) for r in rows]))
+    table.add_rows(rows)
+    table.styles.height = len(rows) + 1
 
 
 class Btn(Button):
@@ -171,8 +219,10 @@ class HelpScreen(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(classes="window wide"):
             with VerticalScroll(id="help_scroll"):
-                yield Static(HELP, markup=False)
-            yield Btn("Show the welcome again", id="h_welcome")
+                yield Static(help_text(), id="help_text")
+            yield Static("Esc, q or ? closes this help.", classes="dim gap", markup=False)
+            with Horizontal(classes="row"):
+                yield Btn("Show the welcome again", id="h_welcome")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -199,7 +249,7 @@ class WelcomeScreen(ModalScreen):
             yield Static("", id="w_text", markup=False)
             yield Static("", id="w_verdict", classes="verdict", markup=False)
             yield DataTable(id="w_preview", show_cursor=False)
-            yield Static("", id="w_note", markup=False)
+            yield Line(id="w_note")
             with Horizontal(id="w_buttons", classes="row"):
                 yield Btn("Next", id="w_next", variant="primary")
                 yield Btn("Try an example", id="w_example", variant="primary")
@@ -223,7 +273,6 @@ class WelcomeScreen(ModalScreen):
             button.display = button.id in self.SHOWN[self.step] and button.id not in hide
         q("#w_verdict").display = self.step == 1 and bool(str(q("#w_verdict", Static).render()))
         q("#w_preview").display = tried and q("#w_preview", DataTable).row_count > 0
-        q("#w_note").display = self.step == 1
         first = next(b for b in self.SHOWN[self.step] if b not in hide)
         q(f"#{first}", Button).focus()
 
@@ -263,19 +312,16 @@ class WelcomeScreen(ModalScreen):
         for k in ("works", "key", "broken"):
             verdict.set_class(k == kind, k)
         cols, rows, _ = simple.preview(r, 56)
-        table = self.query_one("#w_preview", DataTable)
-        table.clear(columns=True)
-        if cols:
-            table.add_columns(*cols)
-            table.add_rows(rows[:3])
-        table.styles.height = len(rows[:3]) + 1
+        fill_table(self.query_one("#w_preview", DataTable), cols, rows[:3])
         self.show_step()
 
     async def save_example(self) -> None:
         name = engine.suggest_name(EXAMPLE_URL)
         problem = await self.app.save_named(name, self.result, EXAMPLE_URL)
         self.saved = not problem
-        self.query_one("#w_note", Static).update(problem or f"Saved as {name}. It will be on your dashboard.")
+        note = self.query_one("#w_note", Static)
+        note.update(problem or f"Saved as {name}. It will be on your dashboard.")
+        note.set_class(bool(problem), "bad")
         self.show_step()
 
 
@@ -298,7 +344,7 @@ class SettingsScreen(ModalScreen):
             with Horizontal(classes="row", id="s_buttons"):
                 yield Btn("Close", id="s_close", variant="primary")
                 yield Btn("Show the welcome again", id="s_welcome")
-            yield Static("Changes apply right away. Press Close when you are done.", classes="dim", markup=False)
+            yield Static("Changes apply right away. Press Close when you are done.", classes="dim gap", markup=False)
 
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         event.stop()
@@ -325,9 +371,9 @@ class SaveDialog(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(classes="window"):
             yield Static("Save this API", classes="title", markup=False)
-            yield Static("Pick a short name for it: small letters, numbers and _ only. You will use the name to find it again.", markup=False)
+            yield Static("Pick a short name for it: small letters, numbers and _ only. You will use the name to find it again.", classes="para", markup=False)
             yield Input(value=self.suggestion, id="save_name")
-            yield Static("", id="save_err", markup=False)
+            yield Line(id="save_err")
             with Horizontal(id="save_buttons", classes="row"):
                 yield Btn("Save", id="save_ok", variant="primary")
                 yield Btn("Cancel", id="save_cancel")
@@ -360,16 +406,16 @@ class KeyDialog(ModalScreen):
 
     BINDINGS = [Binding("escape", "dismiss", show=False)]
 
-    def __init__(self, host: str, keychain: bool):
+    def __init__(self, host: str, keychain: bool, title: str = "Add a key"):
         super().__init__()
-        self.host, self.keychain = host, keychain
+        self.host, self.keychain, self.title_text = host, keychain, title
         self.working = False
 
     def compose(self) -> ComposeResult:
         var = keys.env_var(self.host)
         site = self.host or "the API's website"
         with VerticalScroll(classes="window"):
-            yield Static("Add a key", classes="title", markup=False)
+            yield Static(self.title_text, classes="title", markup=False)
             yield Static("A key is a private password that an API gives you, so it knows who is asking.", classes="para", markup=False)
             yield Static(f"Most APIs give one for free when you sign up on their website. Look for \"API\", \"Developers\" or \"Get a key\" on {site}.", classes="para", markup=False)
             if self.keychain:
@@ -381,8 +427,8 @@ class KeyDialog(ModalScreen):
                     markup=False,
                 )
             yield Input(password=True, placeholder="Paste the key here", id="key_value")
-            yield Static("", id="key_wait", classes="dim", markup=False)
-            yield Static("", id="key_err", markup=False)
+            yield Line(id="key_wait", classes="dim")
+            yield Line(id="key_err")
             with Horizontal(classes="row", id="key_buttons"):
                 yield Btn("Save key" if self.keychain else "Use key once", id="key_ok", variant="primary")
                 yield Btn("Cancel", id="key_cancel")
@@ -419,37 +465,66 @@ class KeyDialog(ModalScreen):
 
 
 class AskDialog(ModalScreen):
-    """The few choices a ready-made question needs: one or two columns from a list, and sometimes some text. Returns ([chosen columns], text) or None."""
+    """A ready-made question's choices, one step at a time: a list to pick from (Enter picks), or a box for some text.
+    A step is (question, [(label, value)]) or (question, None) for text. Returns the answers in order, or None."""
 
     BINDINGS = [Binding("escape", "dismiss", show=False)]
 
-    def __init__(self, title: str, picks: list[tuple[str, list[str]]], text_label: str = ""):
+    def __init__(self, steps: list[tuple[str, list[tuple[str, str | None]] | None]]):
         super().__init__()
-        self.title_text, self.picks, self.text_label = title, picks, text_label
+        self.steps, self.answers = steps, []
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="window"):
-            yield Static(self.title_text, classes="title", markup=False)
-            for i, (label, options) in enumerate(self.picks):
-                yield Static(label, markup=False)
-                yield Select([(o, o) for o in options], allow_blank=False, id=f"pick{i}")
-            if self.text_label:
-                yield Static(self.text_label, markup=False)
-                yield Input(id="ask_text")
-            yield Static("", id="ask_err", markup=False)
+        with Vertical(classes="window"):
+            yield Static("", id="ask_step", classes="dim", markup=False)
+            yield Static("", id="ask_q", classes="title", markup=False)
+            yield OptionList(id="ask_list")
+            yield Input(id="ask_text")
+            yield Line(id="ask_err")
             with Horizontal(classes="row", id="ask_buttons"):
-                yield Btn("Ask", id="ask_ok", variant="primary")
+                yield Btn("Next", id="ask_ok", variant="primary")
                 yield Btn("Cancel", id="ask_cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#pick0" if self.picks else "#ask_text").focus()
+        self.show_step()
+
+    def show_step(self) -> None:
+        q, at = self.query_one, len(self.answers)
+        question, options = self.steps[at]
+        q("#ask_step", Static).update(f"Step {at + 1} of {len(self.steps)}")
+        q("#ask_step").display = len(self.steps) > 1
+        q("#ask_q", Static).update(question)
+        q("#ask_err", Static).update("")
+        q("#ask_ok", Button).label = "Ask" if at == len(self.steps) - 1 else "Next"
+        choices, box = q("#ask_list", OptionList), q("#ask_text", Input)
+        choices.display, box.display = options is not None, options is None
+        if options is None:
+            box.value = ""
+            box.focus()
+        else:
+            choices.clear_options()
+            choices.add_options([label for label, _ in options])
+            choices.highlighted = 0
+            choices.focus()
 
     def go(self) -> None:
-        text = self.query_one("#ask_text", Input).value.strip() if self.text_label else ""
-        if self.text_label and not text:
-            self.query_one("#ask_err", Static).update("Type what to look for.")
-            return
-        self.dismiss(([self.query_one(f"#pick{i}", Select).value for i in range(len(self.picks))], text))
+        _, options = self.steps[len(self.answers)]
+        if options is None:
+            text = self.query_one("#ask_text", Input).value.strip()
+            if not text:
+                self.query_one("#ask_err", Static).update("Type what to look for.")
+                return
+            self.answers.append(text)
+        else:
+            self.answers.append(options[self.query_one("#ask_list", OptionList).highlighted or 0][1])
+        if len(self.answers) == len(self.steps):
+            self.dismiss(self.answers)
+        else:
+            self.show_step()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self.go()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
@@ -458,6 +533,37 @@ class AskDialog(ModalScreen):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         self.go() if event.button.id == "ask_ok" else self.dismiss(None)
+
+
+class RemoveKeyDialog(ModalScreen):
+    """Ask before deleting a host's key: every saved API on that website shares it. Returns True to remove."""
+
+    BINDINGS = [Binding("escape", "dismiss", show=False)]
+
+    def __init__(self, host: str, others: list[str]):
+        super().__init__()
+        self.host, self.others = host, others
+
+    def compose(self) -> ComposeResult:
+        if self.others:
+            names = ", ".join(self.others[:5]) + (f" and {len(self.others) - 5} more" if len(self.others) > 5 else "")
+            shared = f"Every saved API on {self.host} shares this one key, so {names} will lose it too."
+        else:
+            shared = f"No other saved API uses the key of {self.host}."
+        with Vertical(classes="window"):
+            yield Static("Remove the key?", classes="title", markup=False)
+            yield Static(f"lakepull deletes the key for {self.host} from your keychain. You can add it again later.", classes="para", markup=False)
+            yield Static(shared, markup=False)
+            with Horizontal(classes="row", id="rk_buttons"):
+                yield Btn("Remove key", id="rk_ok", variant="primary")
+                yield Btn("Cancel", id="rk_cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#rk_cancel").focus()  # removing is one more key press away
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.dismiss(event.button.id == "rk_ok")
 
 
 class RecordDialog(ModalScreen):
@@ -474,8 +580,8 @@ class RecordDialog(ModalScreen):
     def compose(self) -> ComposeResult:
         with Vertical(classes="window wide"):
             yield Static(self.title_text, classes="title", markup=False)
-            with VerticalScroll(id="record_scroll"):
-                yield Static(self.lines, id="record_text", markup=False)
+            with ScrollableContainer(id="record_scroll"):
+                yield Static(self.lines, id="record_text", markup=False)  # long values scroll sideways, a line never wraps
             yield Static("Arrow keys or PgUp / PgDn scroll. Esc closes.", classes="dim", markup=False)
 
     def on_mount(self) -> None:
@@ -495,7 +601,7 @@ class ColumnsDialog(ModalScreen):
         with Vertical(classes="window"):
             yield Static("Columns to show", classes="title", markup=False)
             yield SelectionList[str](*[(c, c, c in self.chosen) for c in self.columns], id="col_list")
-            yield Static("", id="col_err", markup=False)
+            yield Line(id="col_err")
             yield Static("Space or Enter turns a column on or off. Esc or Done when finished.", classes="dim", markup=False)
             with Horizontal(classes="row"):
                 yield Btn("Done", id="col_done", variant="primary")
@@ -516,31 +622,39 @@ class ColumnsDialog(ModalScreen):
 
 
 class LakepullApp(App):
-    # The one style sheet. Buttons: primary = filled with the accent, secondary = accent bars at the sides; both one line.
-    # Focus (buttons, list items, tabs, table and list cursors) = bold, light background, dark text; an input's frame turns light.
+    # The one style sheet. Boxes are background colour and spaces, never line characters; the only line is the sidebar's edge.
+    # Buttons: one line, 2 spaces each side (padding 1 + line-pad 1), 1 space apart. Primary = accent block, dark text; secondary = raised block; focus = light block, dark text.
+    # Panels (windows, cards, the verdict) = $panel block with 1 line / 2 columns of padding.
     CSS = """
+    $raised: #2a313c;
+    $raised-hover: #343c49;
+    $panel-focus: #222833;
+    $scrim: #0b0d11;
+    $muted-bar: #3a4250;
     Screen { background: $background; }
-    * { scrollbar-color: $accent 40%; scrollbar-color-hover: $accent 70%; scrollbar-color-active: $accent; scrollbar-background: $background; scrollbar-background-hover: $background; scrollbar-background-active: $background; scrollbar-corner-color: $background; }
+    * { scrollbar-size-vertical: 1; scrollbar-size-horizontal: 1; scrollbar-color: $muted-bar; scrollbar-color-hover: $text-muted; scrollbar-color-active: $text-muted; scrollbar-background: $background; scrollbar-background-hover: $background; scrollbar-background-active: $background; scrollbar-corner-color: $background; }
+    .window, .window * { scrollbar-background: $panel; scrollbar-background-hover: $panel; scrollbar-background-active: $panel; scrollbar-corner-color: $panel; }
     .dim { color: $text-muted; }
-    .title { text-style: bold; color: $accent; }
+    Line.-empty { display: none; }
+    .title { text-style: bold; color: $accent; height: auto; margin-bottom: 1; }
     .row { height: auto; }
+    .gap { margin-top: 1; height: auto; }
+    .para { margin-bottom: 1; height: auto; }
 
     Button, Button.-style-default, Button.-style-default.-textual-compact {
-        height: 1; min-width: 0; padding: 0 1; margin: 0 1 0 0; text-style: bold;
-        border: none; border-left: vkey $accent; border-right: vkey $accent;
-        background: transparent; color: $accent; background-tint: transparent; tint: transparent;
+        height: 1; min-width: 0; width: auto; padding: 0 1; line-pad: 1; margin: 0 1 0 0; border: none; text-style: bold;
+        background: $raised; color: $foreground; background-tint: transparent; tint: transparent;
     }
-    Button:hover, Button.-style-default:hover { background: $accent 20%; border-top: none; }
-    Button.-primary, Button.-style-default.-primary { background: $accent; color: $background; border: none; border-left: vkey $accent; border-right: vkey $accent; }
-    Button.-primary:hover, Button.-style-default.-primary:hover { background: $accent 80%; }
-    Button.-active, Button.-style-default.-active, Button.-style-default.-primary.-active { tint: transparent; border: none; border-left: vkey $accent; border-right: vkey $accent; }
-    Button:focus, Button.-style-default:focus, Button.-style-default.-primary:focus {
-        background: $foreground; color: $background; text-style: bold; border-left: vkey $foreground; border-right: vkey $foreground; background-tint: transparent;
-    }
+    Button:hover, Button.-style-default:hover { background: $raised-hover; border: none; }
+    Button.-primary, Button.-style-default.-primary { background: $accent; color: $background; border: none; }
+    Button.-primary:hover, Button.-style-default.-primary:hover { background: $accent 85%; }
+    Button.-active, Button.-style-default.-active, Button.-style-default.-primary.-active { tint: transparent; border: none; }
+    Button:focus, Button.-style-default:focus, Button.-style-default.-primary:focus { background: $foreground; color: $background; text-style: bold; background-tint: transparent; }
 
-    Input { height: 3; border: round $accent 50%; background: transparent; padding: 0 1; }
-    Input:focus { border: round $foreground; background: transparent; background-tint: transparent; }
+    Input, Input:focus { height: 1; border: none; background: $raised; padding: 0 1; background-tint: transparent; }
+    Input:focus { background: $raised-hover; }
     Input > .input--placeholder { color: $text-muted; }
+    #box { height: 3; padding: 1 2; }
 
     ListView { background: transparent; }
     ListView > ListItem { background: transparent; color: $foreground; }
@@ -548,45 +662,55 @@ class LakepullApp(App):
     ListView > ListItem.-highlight { background: transparent; color: $accent; text-style: bold; }
     ListView:focus > ListItem.-highlight { background: $foreground; color: $background; text-style: bold; }
 
+    #ask_list, #ask_list:focus { background: $raised; border: none; height: auto; max-height: 10; padding: 0; background-tint: transparent; }
+    #ask_list > .option-list--option { padding: 0 1; }
+    #ask_list > .option-list--option-highlighted { background: $raised-hover; color: $accent; text-style: bold; }
+    #ask_list:focus > .option-list--option-highlighted { background: $foreground; color: $background; text-style: bold; }
+    #ask_list > .option-list--option-hover { background: $raised-hover; }
+
     TabbedContent, TabPane, Tabs, ContentTabs { background: transparent; }
     Tab { color: $text-muted; }
     Tab:hover { color: $foreground; }
     Tab.-active { color: $accent; text-style: bold; background: transparent; }
     Tabs:focus Tab.-active { color: $background; background: $foreground; text-style: bold; }
-    Underline > .underline--bar { color: $accent; background: $accent 15%; }
+    Underline > .underline--bar { color: $accent; background: transparent; }
 
     DataTable { background: transparent; }
     DataTable > .datatable--header { background: transparent; color: $accent; text-style: bold; }
-    DataTable > .datatable--cursor { background: $accent 25%; color: $foreground; text-style: none; }
+    DataTable > .datatable--cursor { background: $raised; color: $foreground; text-style: none; }
     DataTable:focus > .datatable--cursor { background: $foreground; color: $background; text-style: bold; }
-    DataTable > .datatable--hover { background: $accent 10%; }
+    DataTable > .datatable--hover { background: $raised 50%; }
     DataTable > .datatable--header-hover { background: transparent; }
 
-    SelectionList { background: transparent; border: none; height: auto; max-height: 16; padding: 0; }
-    SelectionList:focus { border: none; background-tint: transparent; }
+    SelectionList, SelectionList:focus { background: transparent; border: none; height: auto; max-height: 14; padding: 0; background-tint: transparent; }
     SelectionList > .option-list--option-highlighted { background: transparent; color: $accent; text-style: bold; }
     SelectionList:focus > .option-list--option-highlighted { background: $foreground; color: $background; text-style: bold; }
-    SelectionList > .selection-list--button { background: $accent 20%; color: $background; }
-    SelectionList > .selection-list--button-selected { background: $accent 20%; color: $accent; text-style: bold; }
-    SelectionList > .selection-list--button-highlighted { background: $foreground; color: $foreground; }
-    SelectionList > .selection-list--button-selected-highlighted { background: $foreground; color: $background; }
+    SelectionList > .selection-list--button { background: $raised; color: $raised; }
+    SelectionList > .selection-list--button-selected { background: $raised; color: $accent; text-style: bold; }
+    SelectionList > .selection-list--button-highlighted { background: $raised; color: $raised; }
+    SelectionList > .selection-list--button-selected-highlighted { background: $raised; color: $accent; }
 
-    RadioSet { height: auto; border: none; background: transparent; padding: 0; }
+    RadioSet { height: auto; border: none; background: transparent; padding: 0; margin-bottom: 1; }
     RadioSet:focus { border: none; background-tint: transparent; }
-    ToggleButton > .toggle--button { color: $accent 30%; background: $accent 15%; }
-    ToggleButton.-on > .toggle--button { color: $accent; background: $accent 15%; }
+    ToggleButton > .toggle--button { color: $raised; background: $raised; }
+    ToggleButton.-on > .toggle--button { color: $accent; background: $raised; }
     RadioSet:focus > RadioButton.-selected > .toggle--label { background: $foreground; color: $background; text-style: bold; }
     RadioSet > RadioButton.-selected > .toggle--label { color: $foreground; background: transparent; }
 
-    ModalScreen { align: center middle; background: $background 80%; }
-    .window { width: 64; max-width: 100%; height: auto; max-height: 100%; padding: 0 2; border: round $accent; background: $background; }
-    .window.wide { width: 86; }
+    ModalScreen { align: center middle; background: $scrim; padding: 1 2; }
+    .window { width: 64; max-width: 100%; height: auto; max-height: 100%; padding: 1 2; border: none; background: $panel; }
+    .window.wide { width: 76; }
     #help_scroll, #record_scroll { height: auto; max-height: 70vh; }
-    #record_scroll { margin: 1 0; }
+    #record_text { width: auto; text-wrap: nowrap; }
+    #record_scroll, #col_list { margin-bottom: 1; }
     #w_text { height: auto; margin: 1 0; }
     #w_preview { height: 4; margin-bottom: 1; }
     #w_note { color: $success; height: auto; }
+    #w_note.bad { color: $error; }
     #save_err, #col_err { color: $error; height: auto; }
+    .window .row { margin-top: 1; }
+    #ask_err { height: auto; color: $error; }
+    #ask_err, #save_err, #col_err, #key_err, #key_wait { margin-top: 1; }
 
     .verdict { height: auto; text-style: bold; }
     .verdict.works, .card .works { color: $success; }
@@ -594,68 +718,72 @@ class LakepullApp(App):
     .verdict.broken, .card .broken { color: $error; }
     .card .unchecked { color: $text-muted; }
 
-    #home { padding: 0 2; }
+    #home { padding: 1 2 0 2; }
     #summary, #hint { height: auto; }
     #hint { color: $text-muted; }
-    #cards { layout: grid; grid-size: 1; grid-gutter: 0 1; grid-rows: 7; height: 1fr; margin: 1 0; }
+    #cards { layout: grid; grid-size: 1; grid-gutter: 1 2; grid-rows: 7; height: 1fr; margin: 1 0; }
     #cards.cols2 { grid-size: 2; }
     #cards.cols3 { grid-size: 3; }
-    .card { border: round $accent 50%; padding: 0 1; height: 7; }
-    .card:focus-within { border: round $foreground; }
+    .card { background: $panel; padding: 1 2; height: 7; }
+    .card:focus-within { background: $panel-focus; }
     .card Static { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     .card .c_name { text-style: bold; }
     .card .c_more { color: $text-muted; }
     #cards.none { layout: vertical; }
     .card.empty { height: auto; }
     .card.empty .c_more { height: auto; text-wrap: wrap; margin: 1 0; color: $foreground; }
-    #home_buttons { height: auto; margin-top: 1; }
+    #home_buttons { height: auto; margin: 1 0; }
 
-    #sidebar { width: 24; border-right: solid $accent 40%; }
+    #workspace { padding-top: 1; }
+    #sidebar { width: 24; border-right: solid $raised; padding: 0 1 0 2; }
     #tabs { width: 1fr; height: 1fr; }
     #tabs > ContentSwitcher, #tabs TabPane { height: 1fr; }
+    #tabs TabPane { padding: 1 2 0 2; }
     #report_scroll, #code_scroll { height: 1fr; }
+    #code_scroll { overflow-x: auto; }
+    #code { width: auto; text-wrap: nowrap; }
+    MarkdownHorizontalRule { border-bottom: none; }
+    MarkdownBlockQuote { border-left: none; background: $panel; padding: 0 2; }
     #overview, #full { height: auto; }
     #table { height: 1fr; }
-    #status { padding: 0 1; height: auto; }
+    #status { height: auto; margin-bottom: 1; }
     #status.empty { display: none; }
-    #rowcount { padding: 0 1; height: auto; }
-    .soon { padding: 1 2; }
+    #rowcount { height: auto; margin-bottom: 1; }
 
-    #verdict { padding: 0 1; border-left: thick $accent; margin-bottom: 1; }
-    #verdict.works { border-left: thick $success; }
-    #verdict.key { border-left: thick $warning; }
-    #verdict.broken { border-left: thick $error; }
-    #ov_text, #ov_more, #ov_warn, #ov_checked, #ov_note { padding: 0 1; height: auto; }
+    #verdict_box { background: $panel; padding: 1 2; height: auto; }
+    #ov_text, #ov_more, #ov_warn, #ov_checked, #ov_note { height: auto; }
+    #ov_text { margin-top: 1; }
     #ov_more, #ov_checked { color: $text-muted; }
+    #ov_checked { margin-top: 1; }
     #ov_warn { color: $warning; margin-top: 1; }
-    #ov_note { color: $success; }
-    #buttons { layout: grid; grid-size: 2; grid-gutter: 1 1; height: auto; padding: 1 1 0 1; }
-    #buttons.wide { grid-size: 4; }
-    #buttons Button { width: auto; }
-    #preview { margin: 1 1 0 1; height: 6; }
-    #b_back, #b_key_dev { margin: 0 1 1 1; }
-    #key_wait, #key_err, #ask_err { height: auto; }
-    .para { margin-bottom: 1; }
-    #key_buttons, #ask_buttons { margin-top: 1; }
-    #key_err, #ask_err { color: $error; }
-    #export_row { height: auto; padding: 0 1; }
-    #export_note { padding: 0 1; height: auto; color: $success; }
+    #ov_note { color: $success; margin-top: 1; }
+    #buttons1, #buttons2, .key_box { height: auto; margin-top: 1; }
+    .key_line { height: 1; margin-bottom: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+    #preview { margin-top: 1; height: 6; }
+    #full .key_box { margin: 0 0 1 0; }
+    #b_back, #b_key_dev { margin-bottom: 1; }
+    #key_wait, #key_err { height: auto; }
+    #key_err { color: $error; }
+    #export_row { height: auto; margin-bottom: 1; }
+    #export_note { height: auto; color: $success; margin-bottom: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     #q_pane { height: 1fr; }
-    #q_intro, #q_said, #q_err { padding: 0 1; height: auto; }
+    #q_intro, #q_said, #q_err { height: auto; }
     #q_err { color: $error; }
-    #q_box { margin: 0 1; }
-    #q_presets { layout: grid; grid-size: 2; grid-gutter: 0 1; height: auto; padding: 1 1 1 1; }
-    #q_presets.wide { grid-size: 3; }
-    #q_presets Button { width: auto; }
+    #q_box { margin-top: 1; }
+    #q_presets { layout: vertical; height: auto; margin: 1 0; }
+    #q_presets Button { width: 24; margin: 0; text-align: left; content-align: left middle; }
+    #q_presets.wide { layout: horizontal; }
+    #q_presets.wide Button { width: auto; margin: 0 1 0 0; }
+    #q_said { margin-bottom: 1; }
     #q_table { height: 1fr; }
-    #langs { height: auto; padding: 0 1; }
-    #code, #code_note { padding: 0 1; height: auto; }
+    #langs { height: auto; margin-bottom: 1; }
+    #code, #code_note { height: auto; }
     #code_note { color: $text-muted; margin-top: 1; }
 
-    #footer { dock: bottom; height: auto; }
-    #next { color: $accent; padding: 0 1; height: auto; }
-    #bar { height: auto; color: $text-muted; padding: 0 1; }
-    #where { width: 1fr; height: auto; }
+    #footer { dock: bottom; height: auto; padding: 0 2; }
+    #next { color: $accent; height: auto; }
+    #bar { height: auto; color: $text-muted; }
+    #where { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     #keys { width: auto; padding-left: 2; }
     """
     BINDINGS = [
@@ -683,6 +811,9 @@ class LakepullApp(App):
         self.apis: list[engine.ApiSummary] = []
         self.cards: list[engine.Card] = []
         self.key_text = ""
+        self.key_where = ""  # engine.key_where of the open API: "" (no key needed), "missing", "keychain" or an environment variable
+        self.status_text = ""  # the line above the report in both modes: "Checking ...", an error
+        self.dev_status = ""  # shown there in Developer mode only: the report's own sentence (Simple says it in plain words)
         self.where = "Home"
         self.result = None  # the ProbeResult on screen (a fresh probe, or the saved one)
         self.report_md = ""
@@ -709,7 +840,7 @@ class LakepullApp(App):
             with Vertical(id="home"):
                 yield Static("", id="summary", markup=False)
                 yield VerticalScroll(id="cards")
-                yield Static("", id="hint", markup=False)
+                yield Line(id="hint")
                 yield HomeInput(placeholder="Paste an API URL, or type a saved API's name", id="box")
                 with Horizontal(id="home_buttons"):
                     yield Btn("Try the example", id="try_example", variant="primary")
@@ -721,21 +852,25 @@ class LakepullApp(App):
                         with VerticalScroll(id="report_scroll"):
                             yield Static("", id="status", markup=False)
                             with Vertical(id="overview"):
-                                yield Static("", id="verdict", classes="verdict", markup=False)
-                                yield Static("", id="ov_text", markup=False)
-                                with Vertical(id="buttons"):
+                                with Vertical(id="verdict_box"):
+                                    yield Static("", id="verdict", classes="verdict", markup=False)
+                                    yield Static("", id="ov_text", markup=False)
+                                yield from self.key_box("")
+                                with Horizontal(id="buttons1"):
                                     yield Btn("Add a key", id="b_key", variant="primary")
                                     yield Btn("Save this API", id="b_save", variant="primary")
                                     yield Btn("Load data now", id="b_load", variant="primary")
+                                with Horizontal(id="buttons2"):
                                     yield Btn("See the data", id="b_see")
                                     yield Btn("Get the code", id="b_code")
                                     yield Btn("Full report", id="b_full")
-                                yield Static("", id="ov_note", markup=False)
+                                yield Line(id="ov_note")
                                 yield DataTable(id="preview", show_cursor=False)
-                                yield Static("", id="ov_more", markup=False)
-                                yield Static("", id="ov_warn", markup=False)
+                                yield Line(id="ov_more")
+                                yield Line(id="ov_warn")
                                 yield Static("", id="ov_checked", markup=False)
                             with Vertical(id="full"):
+                                yield from self.key_box("_dev")
                                 yield Btn("Add a key", id="b_key_dev", variant="primary")
                                 yield Btn("Back to the simple view", id="b_back")
                                 yield Markdown("", id="report_text")
@@ -752,12 +887,12 @@ class LakepullApp(App):
                             yield Input(placeholder="SELECT ...   (press Enter to run it)", id="q_box", select_on_focus=False)
                             with Vertical(id="q_presets"):
                                 yield Btn("How many rows", id="p_count")
-                                yield Btn("Newest 20 rows", id="p_new")
-                                yield Btn("Count by ...", id="p_by")
-                                yield Btn("Average / low / high", id="p_avg")
-                                yield Btn("Find rows with ...", id="p_find")
-                            yield Static("", id="q_said", markup=False)
-                            yield Static("", id="q_err", markup=False)
+                                yield Btn("Newest 20", id="p_new")
+                                yield Btn("Count by …", id="p_by")
+                                yield Btn("Average of …", id="p_avg")
+                                yield Btn("Find …", id="p_find")
+                            yield Line(id="q_said")
+                            yield Line(id="q_err")
                             yield DataTable(id="q_table")
                     with TabPane("4 Snippets", id="snippets"):
                         with VerticalScroll(id="code_scroll"):
@@ -771,6 +906,15 @@ class LakepullApp(App):
             with Horizontal(id="bar"):
                 yield Static("", id="where", markup=False)
                 yield Static("? help  q quit", id="keys", markup=False)
+
+    @staticmethod
+    def key_box(suffix: str):
+        """"Key: stored in your keychain" with Change key / Remove key; once in the overview, once above the developer report."""
+        with Vertical(id=f"key_box{suffix}", classes="key_box"):
+            yield Static("", id=f"key_line{suffix}", classes="key_line", markup=False)
+            with Horizontal(id=f"key_buttons{suffix}", classes="row"):
+                yield Btn("Change key", id=f"b_kchange{suffix}")
+                yield Btn("Remove key", id=f"b_kremove{suffix}")
 
     def on_mount(self) -> None:
         self.register_theme(THEME)
@@ -791,15 +935,20 @@ class LakepullApp(App):
             self.render_table()
 
     def fit_width(self, width: int) -> None:
-        self.query_one("#buttons").set_class(width >= 100, "wide")
-        self.query_one("#q_presets").set_class(width >= 100, "wide")
+        self.query_one("#q_presets").set_class(width >= 104, "wide")  # the five questions fit one row from 104 columns, else a list
         cards = self.query_one("#cards")
         cards.set_class(100 <= width < 140, "cols2")
         cards.set_class(width >= 140, "cols3")
 
     # ---------- small helpers ----------
 
-    def set_status(self, text: str) -> None:
+    def set_status(self, text: str = "", dev: str = "") -> None:
+        """`text` shows in both modes; `dev` in Developer mode only. A mode change redraws it (show_status), so nothing stale is left."""
+        self.status_text, self.dev_status = text, dev
+        self.show_status()
+
+    def show_status(self) -> None:
+        text = self.status_text or ("" if self.simple else self.dev_status)
         status = self.query_one("#status", Static)
         status.update(text)
         status.set_class(not text, "empty")
@@ -824,7 +973,7 @@ class LakepullApp(App):
     def bar_for_api(self, name: str) -> None:
         api = next((a for a in self.apis if a.name == name), None)
         rows = plural(api.rows, "row") if api and api.rows is not None else "no data yet"
-        self.set_bar(name, f"{rows}  ·  last run {ago(api.last_run) if api and api.last_run else 'never'}  ·  {self.key_text}")
+        self.set_bar(name, f"{rows}  ·  ran {ago(api.last_run) if api and api.last_run else 'never'}  ·  {self.key_text}")
 
     async def set_report(self, markdown: str) -> None:
         self.report_md = markdown
@@ -864,8 +1013,10 @@ class LakepullApp(App):
         table.add_rows([[_cell(r[i]) for i in at] for r in rows.rows])
         table.move_cursor(row=max(0, min(keep_row, len(rows.rows) - 1)))
         line = f"{'Showing' if self.simple else 'showing'} {len(rows.rows)} of {rows.total} rows"
-        if hidden := len(rows.columns) - len(shown):
-            line += f"  ·  columns {self.col_at + 1}-{self.col_at + len(shown)} of {len(cols)}  ·  {plural(hidden, 'more column')}: press c to choose, ← → to move"
+        if len(rows.columns) > len(shown):
+            line += f"  ·  columns {self.col_at + 1}-{self.col_at + len(shown)} of {len(cols)}"
+            if len(line) + 14 <= self.size.width - 28:  # the hint only when the line still fits (← → are in the help)
+                line += "  ·  c: choose"
         self.query_one("#rowcount", Static).update(line)
 
     def show_matches(self, text: str) -> None:
@@ -891,9 +1042,17 @@ class LakepullApp(App):
         tabs = self.query_one("#tabs", TabbedContent)
         for tab_id, label in LABELS[self.settings.mode].items():
             tabs.get_tab(tab_id).label = label
-        needs_key = bool(self.result and not self.result.ok and self.result.outcome == "auth")
+        # one rule, so Add a key and Change / Remove never show together: the server asked for a key, or a saved API's key is missing
+        needs_key = bool(self.result and not self.result.ok and self.result.outcome == "auth") or (bool(self.current) and self.key_where == "missing")
         for button_id in ("b_key", "b_key_dev"):
             self.query_one(f"#{button_id}").display = needs_key
+        has_key = bool(self.current) and self.key_where not in ("", "missing") and not needs_key
+        line = "Key: stored in your keychain" if self.key_where == "keychain" else f"Key: from the variable {self.key_where}"
+        for suffix in ("", "_dev"):
+            self.query_one(f"#key_box{suffix}").display = has_key
+            self.query_one(f"#key_line{suffix}", Static).update(line)
+            self.query_one(f"#key_buttons{suffix}").display = self.key_where == "keychain"  # a variable wins over the keychain: changing it here would do nothing
+        self.show_status()
         self.query_one("#overview").display = simple_mode and not self.full_report and not self.busy
         self.query_one("#full").display = not simple_mode or self.full_report
         self.query_one("#b_back").display = simple_mode
@@ -915,18 +1074,21 @@ class LakepullApp(App):
         elif self.simple:
             self.set_next("Next: press Back to the simple view to see the summary again." if self.full_report else simple.next_step(self.result, bool(self.current), self.saved_rows() > 0))
         else:
-            self.set_next("Next: press 2 to see the data, 3 to query it, 4 for code, or r to probe again." if self.current else "Next: press r to probe again, or h to go Home.")
+            self.set_next("Next: press 2 for the data, 3 to query it, 4 for code, r to probe again." if self.current else "Next: press r to probe again, or h to go Home.")
 
     def render_overview(self) -> None:
         q = self.query_one
         r, saved = self.result, bool(self.current)
-        for widget in ("#ov_more", "#ov_warn", "#ov_checked", "#preview"):
+        for widget in ("#ov_checked", "#preview"):
             q(widget).display = bool(r)
         show = {"b_save": simple.saveable(r) and not saved, "b_load": saved, "b_see": saved and self.saved_rows() > 0, "b_code": bool(r and r.snippets), "b_full": bool(self.report_md)}
         for button_id, on in show.items():
             q(f"#{button_id}").display = on
+        q("#buttons1").display = show["b_save"] or show["b_load"] or q("#b_key").display
         q("#ov_note").update(self.note)
         if r is None:
+            q("#ov_more").update("")
+            q("#ov_warn").update("")
             q("#verdict").update("")
             q("#ov_text").update("This API has not been checked yet. Press r to check it." if saved else "")
             return
@@ -939,12 +1101,8 @@ class LakepullApp(App):
         width = max(30, self.size.width - 24 - 8)
         cols, rows, hidden = simple.preview(r, width)
         table = q("#preview", DataTable)
-        table.clear(columns=True)
-        if cols:
-            table.add_columns(*cols)
-            table.add_rows(rows)
+        fill_table(table, cols, rows)
         table.display = bool(cols)
-        table.styles.height = len(rows) + 1
         q("#ov_more").update(simple.more_line(r, len(rows), hidden))
         q("#ov_warn").update("\n".join(f"Heads up: {w}" for w in simple.warnings(r)))
         q("#ov_checked").update(simple.checked(r))
@@ -993,17 +1151,18 @@ class LakepullApp(App):
             if not cols.text:
                 err.update("This table has no text columns to count by.")
                 return
-            self.push_screen(AskDialog("Count the rows by which column?", [("Column", cols.text)]), lambda a: a and self.use_sql(*ask.count_by(table, a[0][0])))
+            self.push_screen(AskDialog([("Count by which column?", [(c, c) for c in cols.text])]), lambda a: a and self.use_sql(*ask.count_by(table, a[0])))
         elif which == "p_avg":
-            if not cols.text or not cols.number:
-                err.update("This needs one column of numbers and one of text, and this table does not have both.")
+            if not cols.number:
+                err.update("This table has no columns of numbers to average.")
                 return
-            self.push_screen(
-                AskDialog("Average, lowest and highest", [("Number column", cols.number), ("For each (text column)", cols.text)]),
-                lambda a: a and self.use_sql(*ask.average_by(table, a[0][0], a[0][1])),
-            )
+            steps = [("Average of which number?", [(c, c) for c in cols.number])]
+            if cols.text:
+                steps.append(("Grouped by?", [(NOTHING, None)] + [(c, c) for c in cols.text]))
+            self.push_screen(AskDialog(steps), lambda a: a and self.use_sql(*ask.average_by(table, a[0], a[1] if len(a) > 1 else None)))
         elif which == "p_find":
-            self.push_screen(AskDialog("Find rows", [("In which column", cols.every)], "That contains this text"), lambda a: a and self.use_sql(*ask.find(table, a[0][0], a[1], cols.every)))
+            steps = [("Find in which column?", [(c, c) for c in cols.every]), ("Containing what text?", None)]
+            self.push_screen(AskDialog(steps), lambda a: a and self.use_sql(*ask.find(table, a[0], a[1], cols.every)))
 
     def use_sql(self, sql: str, said: str) -> None:
         """Simple: run it. Developer: put it in the box for the user to read, change and run."""
@@ -1032,9 +1191,9 @@ class LakepullApp(App):
             return
         table = q("#q_table", DataTable)
         table.add_columns(*(res.columns or ["(no result)"]))
-        table.add_rows([[_cell(v) for v in row] for row in res.rows])
+        table.add_rows([[_shown(v) for v in row] for row in res.rows])
         more = f", the first {len(res.rows)} are shown: add a LIMIT" if res.truncated else ""
-        q("#q_said").update((f"You asked: {said}  ·  " if said else "") + plural(len(res.rows), "row") + more)
+        q("#q_said").update((f"You asked: {said}\n" if said else "") + plural(len(res.rows), "row") + more)  # the answer's size on its own line, never wrapped onto the question
 
     # ---------- Home ----------
 
@@ -1305,6 +1464,10 @@ class LakepullApp(App):
             self.refresh_card(event.button.name)
         elif which in ("b_key", "b_key_dev"):
             self.ask_for_key()
+        elif which.startswith("b_kchange"):
+            self.ask_for_key("Change the key")
+        elif which.startswith("b_kremove"):
+            self.ask_remove_key()
         elif which in ("x_csv", "x_json"):
             self.export_data(which.removeprefix("x_"))
         elif which.startswith("p_"):
@@ -1351,14 +1514,14 @@ class LakepullApp(App):
         if ticket != self._ticket:
             return
         self.busy, self.result, self.problem = False, view.result, view.problem
-        self.set_status("" if self.simple else view.problem)
+        self.set_status("", view.problem)
         await self.set_report(view.markdown)
         self.refresh_view()
 
     @work(exclusive=True, group="open")
     async def open_api(self, name: str, note: str = "") -> None:
         ticket = self._ticket = self._ticket + 1
-        self.key_text = ""
+        self.key_text, self.key_where = "", ""
         self.bar_for_api(name)
         self.busy, self.result, self.note, self.problem, self.full_report, self.cols = True, None, note, "", False, None
         self.set_status("Fetching ...")
@@ -1382,15 +1545,15 @@ class LakepullApp(App):
         except Exception:  # noqa: BLE001 - no table yet: the Query tab says so
             cols = None
         try:
-            key_text = await asyncio.to_thread(engine.key_state, name)
+            key_text, key_where = await asyncio.to_thread(self.key_states, name)
         except Exception:  # noqa: BLE001 - the key line is a convenience
-            key_text = "key unknown"
+            key_text, key_where = "key unknown", ""
         if ticket != self._ticket:
             return
-        self.busy, self.result, self.key_text, self.cols = False, saved_probe, key_text, cols
+        self.busy, self.result, self.key_text, self.key_where, self.cols = False, saved_probe, key_text, key_where, cols
         self.clear_query()
         self.bar_for_api(name)
-        self.set_status("" if self.simple and not report_problem.startswith("Something") else report_problem)
+        self.set_status(report_problem if report_problem.startswith("Something") else "", report_problem)
         await self.set_report(text or "")
         self.set_data(rows, data_problem)
         self.refresh_view()
@@ -1445,11 +1608,39 @@ class LakepullApp(App):
 
     # ---------- Add a key, export ----------
 
+    @staticmethod
+    def key_states(name: str) -> tuple[str, str]:
+        return engine.key_state(name), engine.key_where(name)
+
     @work(exclusive=True, group="key")
-    async def ask_for_key(self) -> None:
+    async def ask_for_key(self, title: str = "Add a key") -> None:
         host = engine.url_host(self.tried or "") if self.tried else engine.api_host(self.current or "")
         keychain = (await asyncio.to_thread(keys.backend)).usable  # may talk to the desktop's secret service
-        self.push_screen(KeyDialog(host, keychain))
+        self.push_screen(KeyDialog(host, keychain, title))
+
+    @work(exclusive=True, group="key")
+    async def ask_remove_key(self) -> None:
+        name = self.current
+        if not name:
+            return
+        host = engine.api_host(name)
+        others = [a.name for a in await asyncio.to_thread(engine.apis_on_host, host) if a.name != name]
+        self.push_screen(RemoveKeyDialog(host, others), lambda ok: ok and self.remove_key(name))
+
+    @work(exclusive=True, group="key")
+    async def remove_key(self, name: str) -> None:
+        try:
+            done = await asyncio.to_thread(engine.remove_key, name)  # may talk to the desktop's secret service
+        except Exception as err:  # noqa: BLE001
+            self.note = _plain(err)
+        else:
+            self.note = "Key removed from your keychain." if done.removed else "There was no key in your keychain."
+            if done.env:
+                self.note += f" The variable {done.env} still holds one; unset it to stop using it."
+        self.key_text, self.key_where = await asyncio.to_thread(self.key_states, name)
+        self.bar_for_api(name)
+        self.set_status("", self.note)
+        self.refresh_view()
 
     async def add_key(self, value: str) -> str:
         """Called by the Add a key window. Returns a plain sentence when the key did not work, "" when the server accepted it (and it was kept, if a keychain exists).
@@ -1473,10 +1664,10 @@ class LakepullApp(App):
         else:
             var = done.stored.env
             self.note = f"The key worked, but it was not kept: {done.stored.reason}. To use it every time, set the environment variable {var} before you start lakepull."
-        self.set_status("" if self.simple else self.problem or self.note)
+        self.set_status("", self.problem or self.note)
         await self.set_report(view.markdown)
         if self.current:
-            self.key_text = await asyncio.to_thread(engine.key_state, self.current)
+            self.key_text, self.key_where = await asyncio.to_thread(self.key_states, self.current)
             self.bar_for_api(self.current)
         self.refresh_view()
         return ""
@@ -1497,4 +1688,4 @@ class LakepullApp(App):
         except Exception as err:  # noqa: BLE001
             self.set_export_note(_plain(err))
             return
-        self.set_export_note(f"Saved {plural(done.rows, 'row')} as {fmt.upper()}: {done.path}\nOpen the folder: {done.path.parent}")
+        self.set_export_note(f"Saved {plural(done.rows, 'row')}: {_short(done.path)}\nOpen the folder: {_short(done.path.parent)}")

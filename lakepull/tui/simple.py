@@ -151,9 +151,9 @@ def next_step(r: ProbeResult | None, saved: bool, has_rows: bool) -> str:
     if r is None:
         return "Next: press r to check this API again." if saved else "Next: pick an API on the left, or press Home."
     if not r.ok or r.answer_error:
-        return "Next: press Add a key and paste your key." if r.outcome == "auth" and not r.ok else "Next: fix the address and press r to try again, or go Home and paste another."
+        return "Next: press Add a key and paste your key." if r.outcome == "auth" and not r.ok else "Next: fix the address and press r, or go Home and paste another."
     if saved:
         return "Next: press See the data to look at the rows." if has_rows else "Next: press Load data now to download the items."
     if saveable(r):
-        return "Next: press Save this API to keep it, or Get the code to use it in your own program."
+        return "Next: press Save this API to keep it, or Get the code to use it."
     return "Next: press Get the code to use this in your own program."

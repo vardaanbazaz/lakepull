@@ -808,6 +808,25 @@ def release_key(name: str, host: str) -> tuple[bool, list[str]]:
 
 
 @dataclass
+class KeyRemoved:
+    removed: bool  # False when no key of the host was in the keychain
+    host: str
+    users: list[str]  # the saved APIs on the host, which now have no key
+    env: str = ""  # an environment variable that still holds a key, "" when none
+
+
+def remove_key(target: str) -> KeyRemoved:
+    """Delete the host's key from the keychain (and an older entry of the API alone). `target` is a saved API's name or a host."""
+    name, host = key_target(target)
+    removed = keys.remove(host)
+    if name:
+        removed = keys.remove(name) or removed
+    found = keys.get(name or "", host)
+    env = found.source.removeprefix("environment variable ") if found and found.source.startswith("environment") else ""
+    return KeyRemoved(removed, host, [a.name for a in apis_on_host(host)], env)
+
+
+@dataclass
 class KeyTest:
     ok: bool
     status: int
@@ -957,6 +976,17 @@ def key_state(name: str) -> str:
     if api.auth.get("needed") != "yes":
         return "no key needed"
     return "key stored" if keys.get(name, keys.host_of(api.url)) else "key missing"
+
+
+def key_where(name: str) -> str:
+    """Where a saved API's key comes from: "" when it needs none, "missing", "keychain", or the environment variable that holds it."""
+    api = apis.load(name)
+    if api.auth.get("needed") != "yes":
+        return ""
+    found = keys.get(name, keys.host_of(api.url))
+    if not found:
+        return "missing"
+    return found.source.removeprefix("environment variable ") if found.source.startswith("environment") else "keychain"
 
 
 def _last_probe(cfg: Config, name: str) -> tuple[datetime, str] | None:

@@ -268,7 +268,7 @@ def test_overview_of_a_working_api(cfg_ready, site, size):
         for b in ("b_save", "b_code", "b_full"):
             assert app.query_one(f"#{b}").display and inside(app, app.query_one(f"#{b}")), b
         assert not app.query_one("#b_load").display and not app.query_one("#b_see").display
-        assert text(app, "#next") == "Next: press Save this API to keep it, or Get the code to use it in your own program."
+        assert text(app, "#next") == "Next: press Save this API to keep it, or Get the code to use it."
         assert text(app, "#status") == "" and not app.query_one("#full").display
 
     drive(cfg_ready, script, size, mode="simple")
@@ -543,9 +543,11 @@ def test_long_text_wraps_on_home_and_in_the_workspace(cfg_ready, site, capsys):
     async def script(app, pilot):
         statics = [w for w in app.query("#home Static") if w.id not in ("logo", "gap")]
         await type_in_box(app, pilot, site.url("/items"))  # (Home is hidden now; check it first below)
-        for wid in ("#verdict", "#ov_text", "#next", "#where"):
+        for wid in ("#verdict", "#ov_text", "#next"):
             w = app.query_one(wid)
             assert w.region.x + w.region.width <= app.size.width and w.styles.height.unit.name == "AUTO", wid
+        where = app.query_one("#where")  # the bar stays one line: a long name ends in "…" instead of wrapping
+        assert where.region.right <= app.size.width and where.region.height == 1 and where.styles.text_wrap == "nowrap"
         assert statics
 
     async def home(app, pilot):

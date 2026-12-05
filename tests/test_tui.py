@@ -12,7 +12,7 @@ from textual.widgets import DataTable, Input, ListView, Markdown, Static
 
 from lakepull import apis, cli, config, engine
 from lakepull.errors import LakepullError
-from lakepull.tui.app import EXAMPLE_URL, HelpScreen, LakepullApp, ago
+from lakepull.tui.app import EXAMPLE_URL, KEY_WIDTH, HelpScreen, LakepullApp, ago
 from conftest import Resp, item, paged
 
 SIZES = pytest.mark.parametrize("size", [(100, 30), (80, 24)], ids=["100x30", "80x24"])
@@ -270,7 +270,7 @@ def test_typed_name_opens_the_workspace(cfg_ready, site, capsys, size):
         assert "Verdict" in app.query_one("#report_text", Markdown).source
         assert app.query_one("#sidebar", ListView).highlighted_child.name == "cats"
         bar = text(app, "#where")
-        assert bar.startswith("cats  ·  5 rows  ·  last run just now  ·  no key needed")
+        assert bar.startswith("cats  ·  5 rows  ·  ran just now  ·  no key needed")
 
     drive(cfg_ready, script, size)
 
@@ -454,7 +454,9 @@ def test_data_tab_shows_at_most_six_columns_and_moves_one_at_a_time(cfg_ready, s
         await pilot.press("2")
         first = shown_columns(app)
         assert 2 <= len(first) <= 6 and first[0] == "id"
-        assert f"{13 - len(first)} more columns: press c to choose" in text(app, "#rowcount")  # 12 fields + ingested_at
+        line = text(app, "#rowcount")
+        assert f"columns 1-{len(first)} of 13" in line and len(line) <= size[0] - 28  # 12 fields + ingested_at; one line
+        assert ("c: choose" in line) == (size[0] >= 100)  # the hint only where it fits
         await pilot.press("right")
         assert shown_columns(app)[0] == first[1]
         await pilot.press("left", "left")  # cannot go before the first
@@ -487,7 +489,7 @@ def test_column_chooser_hides_and_shows_columns(cfg_ready, site, capsys):
         assert isinstance(app.screen, ColumnsDialog) and "at least one" in text(app.screen, "#col_err")
         app.screen.query_one(SelectionList).select_all()
         await click_stable(pilot, "#col_done")
-        assert shown_columns(app)[:2] == ["id", "field1"] and "more columns" in text(app, "#rowcount")
+        assert shown_columns(app)[:2] == ["id", "field1"] and "c: choose" in text(app, "#rowcount")
 
     drive(cfg_ready, script, (120, 35))
 
@@ -553,13 +555,15 @@ def test_arrow_keys_move_along_a_row_of_buttons_and_enter_presses(cfg_ready, sit
         await type_in_box(app, pilot, "cats")
         app.query_one("#b_load").focus()
         await pilot.press("right")
-        assert app.focused.id == "b_code"  # See the data is hidden until there are rows
-        await pilot.press("left")
-        assert app.focused.id == "b_load"
-        await pilot.press("down")  # the next row of the grid (80 columns: 2 a row)
+        assert app.focused.id == "b_load"  # alone on its row: nothing to the right
+        await pilot.press("down")  # the second row: See the data is hidden until there are rows
+        assert app.focused.id == "b_code"
+        await pilot.press("right")
         assert app.focused.id == "b_full"
+        await pilot.press("left")
+        assert app.focused.id == "b_code"
         await pilot.press("up")
-        assert app.focused.id in ("b_load", "b_code")
+        assert app.focused.id == "b_load"
         await pilot.press("tab")
         assert app.focused is not None  # Tab still moves focus
         app.query_one("#b_code").focus()
@@ -647,7 +651,7 @@ def test_help_lists_the_keys_everywhere(cfg_ready, site, capsys):
     async def script(app, pilot):
         await pilot.press("question_mark")  # empty box: opens help instead of typing
         assert isinstance(app.screen, HelpScreen) and app.query_one("#box", Input).value == ""
-        shown = str(app.screen.query_one(Static).render())
+        shown = str(app.screen.query_one("#help_text", Static).render())
         for word in ("Enter", "Up / Down", "1 2 3 4", "Tab", "Esc", "h ", "q ", "r "):
             assert word in shown
         await pilot.press("escape")
@@ -673,6 +677,19 @@ def test_help_fits_80x24(cfg_ready):
         window = app.screen.query_one(".window")
         assert window.region.y >= 0 and window.region.bottom <= 24 and window.region.width <= 80
         assert app.screen.query_one("#h_welcome").region.bottom <= 23  # the button is not pushed off the window
+
+    drive(cfg_ready, script, (80, 24))
+
+
+def test_help_is_two_columns_one_line_each_at_80_columns(cfg_ready):
+    async def script(app, pilot):
+        await pilot.press("f1")
+        window, page = app.screen.query_one(".window").region, app.screen.query_one("#help_scroll")
+        assert window.x >= 2 and window.right <= 78  # off both edges
+        lines = str(app.screen.query_one("#help_text", Static).render()).splitlines()
+        assert max(map(len, lines)) <= page.region.width - 1  # nothing wraps (1 column for the scrollbar)
+        entries = [l for l in lines if l and not l[0].isupper() or l.startswith(("Up", "Enter", "Esc", "Left", "PgUp", "Tab"))]
+        assert all(l[KEY_WIDTH] != " " and l[KEY_WIDTH - 1] == " " for l in entries if len(l) > KEY_WIDTH)  # descriptions start in one column
 
     drive(cfg_ready, script, (80, 24))
 

@@ -25,10 +25,14 @@ def count_by(table: str, column: str) -> tuple[str, str]:
     )
 
 
-def average_by(table: str, number: str, by: str) -> tuple[str, str]:
+def average_by(table: str, number: str, by: str | None = None) -> tuple[str, str]:
+    """The average, lowest and highest of a number column, for each value of `by`, or over all rows when `by` is None."""
     n = ident(number)
+    stats = f"avg({n}) AS average, min({n}) AS lowest, max({n}) AS highest"
+    if by is None:
+        return f"SELECT {stats} FROM {ident(table)}", f"the average, lowest and highest {number} over all rows."
     return (
-        f"SELECT {ident(by)}, avg({n}) AS average, min({n}) AS lowest, max({n}) AS highest FROM {ident(table)} GROUP BY {ident(by)} ORDER BY {ident(by)}",
+        f"SELECT {ident(by)}, {stats} FROM {ident(table)} GROUP BY {ident(by)} ORDER BY {ident(by)}",
         f"the average, lowest and highest {number} for each {by}.",
     )
 
